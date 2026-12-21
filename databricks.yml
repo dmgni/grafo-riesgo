@@ -1,0 +1,153 @@
+# Bundle de despliegue: el mismo codigo se lleva del workspace personal al del banco
+# cambiando solo el target.  Uso:
+#   databricks bundle validate -t personal
+#   databricks bundle deploy   -t personal
+#   databricks bundle run poc_construir_grafo -t personal     # datos sinteticos + grafo + permisos
+#   databricks bundle run grafo_app -t personal               # inicia la app
+bundle:
+  name: grafo-riesgo
+
+variables:
+  catalogo:
+    description: Catalogo donde se escriben las tablas grafo_*
+    default: workspace
+  esquema:
+    description: Esquema de las tablas grafo_*
+    default: grafo_pla
+  warehouse_id:
+    description: ID del SQL warehouse que usara la app (Compute > SQL Warehouses)
+  modo:
+    description: completo | incremental
+    default: completo
+  motor_metricas:
+    default: auto
+
+resources:
+  apps:
+    grafo_app:
+      name: red-relaciones-${bundle.target}
+      description: Exploracion del multigrafo de riesgo (PLA / fraude)
+      source_code_path: ./app
+      resources:
+        - name: sql-warehouse
+          sql_warehouse:
+            id: ${var.warehouse_id}
+            permission: CAN_USE
+      # Para GRAFO_AUTH=usuario (on-behalf-of) descomentar:
+      # user_api_scopes:
+      #   - sql
+
+  jobs:
+    construir_grafo:
+      name: grafo-riesgo-construccion-${bundle.target}
+      tasks:
+        - task_key: construir_multigrafo
+          notebook_task:
+            notebook_path: ./notebooks/02_construir_multigrafo.py
+            base_parameters:
+              catalogo: ${var.catalogo}
+              esquema: ${var.esquema}
+              modo: ${var.modo}
+              motor_metricas: ${var.motor_metricas}
+        - task_key: permisos_app
+          depends_on:
+            - task_key: construir_multigrafo
+          notebook_task:
+            notebook_path: ./notebooks/03_permisos_app.py
+            base_parameters:
+              catalogo: ${var.catalogo}
+              esquema: ${var.esquema}
+              principal: ${resources.apps.grafo_app.service_principal_client_id}
+
+targets:
+  personal:
+    mode: development
+    default: true
+    # workspace:
+    #   host: https://<tu-workspace>.cloud.databricks.com
+    resources:
+      jobs:
+        # Solo en la PoC: genera datos sinteticos y luego construye el grafo
+        poc_construir_grafo:
+          name: grafo-riesgo-poc-${bundle.target}
+          tasks:
+            - task_key: datos_sinteticos
+              notebook_task:
+                notebook_path: ./notebooks/01_datos_sinteticos.py
+                base_parameters:
+                  catalogo: ${var.catalogo}
+                  esquema: ${var.esquema}
+            - task_key: construir_multigrafo
+              depends_on:
+                - task_key: datos_sinteticos
+              notebook_task:
+                notebook_path: ./notebooks/02_construir_multigrafo.py
+                base_parameters:
+                  catalogo: ${var.catalogo}
+                  esquema: ${var.esquema}
+                  modo: ${var.modo}
+              motor_metricas: ${var.motor_metricas}
+            - task_key: permisos_app
+              depends_on:
+                - task_key: construir_multigrafo
+              notebook_task:
+                notebook_path: ./notebooks/03_permisos_app.py
+                base_parameters:
+                  catalogo: ${var.catalogo}
+                  esquema: ${var.esquema}
+                  principal: ${resources.apps.grafo_app.service_principal_client_id}
+
+  banco:
+    mode: production
+    workspace:
+      host: https://<workspace-del-banco>.azuredatabricks.net
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalogo: <catalogo_riesgo>
+      esquema: grafo_pla
+      modo: incremental          # la primera carga ejecutarla una vez con --var modo=completo
+      motor_metricas: graphframes
+    # run_as:
+    #   service_principal_name: <sp-de-despliegue>
+    resources:
+      jobs:
+        construir_grafo:
+          # GraphFrames necesita cluster clasico con Runtime ML (serverless no admite JAR)
+          job_clusters:
+            - job_cluster_key: grafo
+              new_cluster:
+                spark_version: <version-ml-lts>      # p.ej. la ultima LTS "ML" disponible en el workspace
+                node_type_id: <tipo-de-nodo>        # p.ej. Standard_E8ds_v5 (memoria) en Azure
+                autoscale: {min_workers: 2, max_workers: 8}
+                data_security_mode: SINGLE_USER
+                runtime_engine: PHOTON
+          tasks:
+            - task_key: construir_multigrafo
+              job_cluster_key: grafo
+              notebook_task:
+                notebook_path: ./notebooks/02_construir_multigrafo.py
+                base_parameters:
+                  catalogo: ${var.catalogo}
+                  esquema: ${var.esquema}
+                  modo: ${var.modo}
+                  motor_metricas: ${var.motor_metricas}
+            - task_key: permisos_app
+              depends_on:
+                - task_key: construir_multigrafo
+              notebook_task:
+                notebook_path: ./notebooks/03_permisos_app.py
+                base_parameters:
+                  catalogo: ${var.catalogo}
+                  esquema: ${var.esquema}
+                  principal: ${resources.apps.grafo_app.service_principal_client_id}
+          schedule:
+            quartz_cron_expression: "0 30 5 * * ?"   # diario 05:30
+            timezone_id: America/Santiago
+          email_notifications:
+            on_failure:
+              - <equipo-mrnf>@<banco>.cl
+      apps:
+        grafo_app:
+          permissions:
+            - group_name: <grupo-analistas-pla-fraude>
+              level: CAN_USE

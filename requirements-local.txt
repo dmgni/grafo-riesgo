@@ -1,0 +1,9 @@
+# Desarrollo local (pipeline con Spark local + app sobre DuckDB)
+-r app/requirements.txt
+pyspark==3.5.*
+duckdb>=1.0
+pandas>=2.0
+numpy>=1.26
+pyarrow>=14
+# opcional, para scripts/captura_ui.py
+playwright

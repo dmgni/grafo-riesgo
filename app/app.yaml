@@ -1,0 +1,30 @@
+# Configuracion de ejecucion de la Databricks App
+command: ["python", "app.py"]
+
+env:
+  # ID del SQL warehouse: viene del recurso "sql-warehouse" de la app (no se hardcodea)
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: sql-warehouse
+  - name: GRAFO_BACKEND
+    value: databricks
+  # Donde estan las tablas grafo_* (cambiar al pasar al banco)
+  - name: GRAFO_CATALOGO
+    value: workspace
+  - name: GRAFO_ESQUEMA
+    value: grafo_pla
+  # app = service principal de la app (PoC) | usuario = identidad del analista (recomendado en el banco)
+  - name: GRAFO_AUTH
+    value: app
+  # Limites de exploracion (protegen al warehouse y mantienen la vista legible)
+  - name: GRAFO_MAX_SALTOS
+    value: "4"
+  - name: GRAFO_MAX_NODOS
+    value: "400"
+  - name: GRAFO_MAX_NODOS_TOPE
+    value: "1500"
+  - name: GRAFO_MAX_VECINOS
+    value: "40"
+  - name: GRAFO_MAX_COMERCIOS
+    value: "5"
+  - name: GRAFO_HUB_GRADO
+    value: "150"

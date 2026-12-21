@@ -1,0 +1,346 @@
+"""
+Servicio de exploracion del multigrafo.
+
+Expansion por saltos (BFS) contra grafo_adyacencia: una consulta SQL por salto, filtrada por
+periodo y tipos de relacion, agregada por (nodo, vecino, tipo) y limitada a los `max_vecinos`
+vecinos mas relevantes de cada nodo (las relaciones estructurales siempre primero, luego por
+monto). Los "hubs" (comercios o nodos con grado muy alto) se muestran pero no se expanden, para
+que una consulta de 3-4 saltos no explote. Al final se traen las aristas entre los nodos del
+ultimo salto para que se vean anillos y ciclos.
+
+El resultado se arma como un networkx.MultiDiGraph (un par de nodos puede tener varias
+aristas de distinto tipo) y se calculan metricas locales antes de serializarlo a Cytoscape.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections import defaultdict
+from datetime import date, timedelta
+
+import networkx as nx
+
+from .config import CFG
+from .datos import repo
+
+TIPOS = ["TRANSFERENCIA", "COMPRA_TC", "COMPRA_TD", "SOCIETARIA", "FAMILIAR", "DISPOSITIVO"]
+ESTRUCTURALES = ("SOCIETARIA", "FAMILIAR")
+_ID_OK = re.compile(r"^[A-Z0-9][A-Z0-9_\-.:]{0,63}$")
+_RUT = re.compile(r"^(\d{1,3}(?:\.?\d{3}){1,2})-?([\dK])$")
+
+
+# ---------------------------------------------------------------------------
+# Validacion / normalizacion (todo valor que va al SQL pasa por aqui)
+# ---------------------------------------------------------------------------
+
+def normalizar_ids(texto: str | list[str]) -> list[str]:
+    """Acepta RUT con o sin puntos/guion (12.345.678-9, 123456789) o IDs de nodo (DEV-000123)."""
+    tokens = texto if isinstance(texto, list) else re.split(r"[\s,;]+", texto or "")
+    out = []
+    for tok in tokens:
+        tok = tok.strip().upper()
+        if not tok:
+            continue
+        m = _RUT.match(tok)
+        if m:
+            tok = f"{m.group(1).replace('.', '')}-{m.group(2)}"
+        if not _ID_OK.match(tok):
+            raise ValueError(f"Identificador no valido: {tok!r}")
+        if tok not in out:
+            out.append(tok)
+    return out
+
+
+def _lista_sql(ids) -> str:
+    for i in ids:
+        if not _ID_OK.match(i):
+            raise ValueError(f"Identificador no valido: {i!r}")
+    return ", ".join(f"'{i}'" for i in ids)
+
+
+def _fecha(s: str) -> str:
+    return date.fromisoformat(s).isoformat()
+
+
+def _tipos(tipos) -> list[str]:
+    t = [x for x in (tipos or TIPOS) if x in TIPOS]
+    if not t:
+        raise ValueError("Debe seleccionar al menos un tipo de relacion")
+    return t
+
+
+# ---------------------------------------------------------------------------
+# SQL
+# ---------------------------------------------------------------------------
+
+def _sql_vecindario(nodos, desde, hasta, tipos, monto_min, max_vecinos, solo_vecinos=None, max_comercios=5) -> str:
+    filtro_vec = f"AND nbr_id IN ({_lista_sql(solo_vecinos)})" if solo_vecinos else ""
+    transaccionales = ", ".join(f"'{t}'" for t in tipos if t not in ESTRUCTURALES) or "''"
+    return f"""
+WITH base AS (
+  SELECT node_id, nbr_id, src_id, dst_id, edge_type, subtipo, dirigida, nbr_type, nbr_grado,
+         SUM(n_ops) AS n_ops, SUM(monto_total) AS monto_total, MAX(monto_max) AS monto_max,
+         MIN(fecha_desde) AS fecha_desde, MAX(fecha_hasta) AS fecha_hasta, MAX(attrs) AS attrs
+  FROM {CFG.t('grafo_adyacencia')}
+  WHERE node_id IN ({_lista_sql(nodos)})
+    AND edge_type IN ({', '.join(f"'{t}'" for t in tipos)})
+    AND ({_filtro_periodo(desde, hasta)})
+    {filtro_vec}
+  GROUP BY node_id, nbr_id, src_id, dst_id, edge_type, subtipo, dirigida, nbr_type, nbr_grado
+),
+basef AS (
+  SELECT * FROM base
+  WHERE edge_type NOT IN ({transaccionales}) OR monto_total IS NULL OR monto_total >= {float(monto_min)}
+),
+vec AS (
+  SELECT node_id, nbr_id, CASE WHEN MAX(nbr_type) = 'COMERCIO' THEN 1 ELSE 0 END AS es_comercio,
+         MAX(CASE WHEN edge_type IN ('SOCIETARIA', 'FAMILIAR') THEN 1 ELSE 0 END) AS estructural,
+         SUM(COALESCE(monto_total, 0)) AS m, SUM(n_ops) AS n
+  FROM basef GROUP BY node_id, nbr_id
+),
+rv AS (
+  SELECT node_id, nbr_id,
+         ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY estructural DESC, m DESC, n DESC, nbr_id) AS rn,
+         ROW_NUMBER() OVER (PARTITION BY node_id, es_comercio ORDER BY m DESC, n DESC, nbr_id) AS rn_grupo,
+         es_comercio,
+         COUNT(*) OVER (PARTITION BY node_id) AS n_vecinos_periodo
+  FROM vec
+)
+SELECT b.*, rv.rn, rv.n_vecinos_periodo
+FROM basef b JOIN rv ON b.node_id = rv.node_id AND b.nbr_id = rv.nbr_id
+WHERE rv.rn <= {int(max_vecinos)} AND (rv.es_comercio = 0 OR rv.rn_grupo <= {int(max_comercios)})
+"""
+
+
+def _filtro_periodo(desde: str, hasta: str) -> str:
+    """Periodo exacto leyendo lo minimo: meses completos con filas grano MES y solo los dias de los
+    meses parciales (bordes del rango) con filas grano DIA. Estructurales por vigencia."""
+    d, h = date.fromisoformat(desde), date.fromisoformat(hasta)
+    mes_ini = d if d.day == 1 else _primero_mes_siguiente(d)
+    sig = h + timedelta(days=1)
+    mes_fin_excl = sig if sig.day == 1 else date(h.year, h.month, 1)  # primer dia NO cubierto por meses completos
+    return (f"(grano = 'ESTATICO' AND fecha_hasta >= DATE '{desde}' AND fecha_desde <= DATE '{hasta}')"
+            f" OR (grano = 'MES' AND periodo >= DATE '{mes_ini}' AND periodo < DATE '{mes_fin_excl}')"
+            f" OR (grano = 'DIA' AND periodo BETWEEN DATE '{desde}' AND DATE '{hasta}'"
+            f" AND (periodo < DATE '{mes_ini}' OR periodo >= DATE '{mes_fin_excl}'))")
+
+
+def _primero_mes_siguiente(d: date) -> date:
+    return date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+
+
+def _sql_nodos(ids) -> str:
+    return f"SELECT * FROM {CFG.t('grafo_nodos')} WHERE node_id IN ({_lista_sql(ids)})"
+
+
+# ---------------------------------------------------------------------------
+# Expansion
+# ---------------------------------------------------------------------------
+
+def _expandible(tipo, grado, expandir_comercios, hub_grado) -> bool:
+    if tipo == "COMERCIO" and not expandir_comercios:
+        return False
+    return (grado or 0) <= hub_grado or (tipo == "COMERCIO" and expandir_comercios)
+
+
+def explorar(ids, saltos=2, desde=None, hasta=None, tipos=None, expandir_comercios=False,
+             hub_grado=None, max_nodos=None, max_vecinos=None, monto_min=0, contexto_ids=None,
+             max_comercios=None, token=None) -> dict:
+    t0 = time.time()
+    R = repo()
+    semillas = normalizar_ids(ids)
+    if not semillas:
+        raise ValueError("Ingresa al menos un RUT o ID de nodo")
+    contexto = [c for c in normalizar_ids(contexto_ids or []) if c not in semillas]
+    saltos = max(0, min(int(saltos), CFG.max_saltos))
+    desde, hasta = _fecha(desde), _fecha(hasta)
+    tipos = _tipos(tipos)
+    hub_grado = int(hub_grado or CFG.hub_grado)
+    max_nodos = max(10, min(int(max_nodos or CFG.max_nodos), CFG.max_nodos_tope))
+    max_vecinos = max(1, min(int(max_vecinos or CFG.max_vecinos), 500))
+    max_comercios = max(0, min(int(CFG.max_comercios if max_comercios is None else max_comercios), 500))
+    n_consultas = 0
+
+    info_sem = {f["node_id"]: f for f in R.consultar(_sql_nodos(semillas), token)}
+    n_consultas += 1
+    encontrados = [s for s in semillas if s in info_sem]
+    no_encontrados = [s for s in semillas if s not in info_sem]
+
+    salto = {s: 0 for s in encontrados}
+    meta_nodo = {s: (info_sem[s]["node_type"], info_sem[s].get("grado_total")) for s in encontrados}
+    aristas: dict[tuple, dict] = {}
+    vecinos_ocultos: dict[str, int] = {}
+    no_expandidos: set[str] = set()
+    truncado = False
+    frontera = list(encontrados)
+
+    def agregar_arista(f):
+        clave = (f["src_id"], f["dst_id"], f["edge_type"], f["subtipo"] or "")
+        if clave not in aristas:
+            aristas[clave] = f
+
+    for h in range(1, saltos + 1):
+        expandir = []
+        for n in frontera:
+            tipo, grado = meta_nodo.get(n, (None, 0))
+            if h == 1 and n in encontrados:  # las semillas siempre se expanden (con tope de vecinos)
+                expandir.append(n)
+            elif _expandible(tipo, grado, expandir_comercios, hub_grado):
+                expandir.append(n)
+            else:
+                no_expandidos.add(n)
+        if not expandir:
+            break
+        filas = R.consultar(_sql_vecindario(expandir, desde, hasta, tipos, monto_min, max_vecinos,
+                                                max_comercios=max_comercios), token)
+        n_consultas += 1
+        nuevos = []
+        filas.sort(key=lambda f: (f["rn"], f["node_id"]))  # los vecinos mas relevantes entran primero
+        for f in filas:
+            vecinos_ocultos[f["node_id"]] = max(0, int(f["n_vecinos_periodo"]) - max_vecinos)
+            nb = f["nbr_id"]
+            if nb not in salto:
+                if len(salto) >= max_nodos:
+                    truncado = True
+                    continue
+                salto[nb] = h
+                meta_nodo[nb] = (f["nbr_type"], f["nbr_grado"])
+                nuevos.append(nb)
+            agregar_arista(f)
+        frontera = nuevos
+        if truncado or not frontera:
+            break
+
+    # aristas entre nodos del ultimo salto (y con el contexto ya dibujado en pantalla)
+    for c in contexto:
+        salto.setdefault(c, -1)
+    ultimos = [n for n in (frontera + contexto) if _expandible(*meta_nodo.get(n, (None, 0)), expandir_comercios, hub_grado)
+               or n in contexto]
+    # los hubs (p.ej. comercios masivos) no reciben aristas extra: conectarian a casi todos y ensucian la vista
+    no_hubs = [n for n in salto if n in contexto or n in encontrados
+               or _expandible(*meta_nodo.get(n, (None, 0)), expandir_comercios, hub_grado)]
+    if ultimos and len(no_hubs) > 1:
+        for i in range(0, len(ultimos), 300):
+            filas = R.consultar(_sql_vecindario(ultimos[i:i + 300], desde, hasta, tipos, monto_min, max_vecinos,
+                                                solo_vecinos=no_hubs, max_comercios=max_comercios), token)
+            n_consultas += 1
+            for f in filas:
+                agregar_arista(f)
+
+    ids_nodos = list(salto)
+    info = {}
+    for i in range(0, len(ids_nodos), 500):
+        for f in R.consultar(_sql_nodos(ids_nodos[i:i + 500]), token):
+            info[f["node_id"]] = f
+        n_consultas += 1
+
+    G = _armar_multigrafo(salto, info, aristas, encontrados, vecinos_ocultos, no_expandidos)
+    salida = _a_cytoscape(G)
+    salida["stats"] = {
+        "nodos": G.number_of_nodes(), "aristas": G.number_of_edges(), "semillas": encontrados,
+        "no_encontrados": no_encontrados, "truncado": truncado, "max_nodos": max_nodos,
+        "no_expandidos": sorted(no_expandidos), "consultas_sql": n_consultas,
+        "ms": int((time.time() - t0) * 1000), "desde": desde, "hasta": hasta,
+    }
+    return salida
+
+
+def _armar_multigrafo(salto, info, aristas, semillas, ocultos, no_expandidos) -> nx.MultiDiGraph:
+    G = nx.MultiDiGraph()
+    for n, h in salto.items():
+        attrs = dict(info.get(n, {"node_id": n, "node_type": "DESCONOCIDO", "label": n}))
+        attrs.update(salto=h, semilla=n in semillas, vecinos_ocultos=ocultos.get(n, 0),
+                     no_expandido=n in no_expandidos)
+        G.add_node(n, **attrs)
+    for (s, d, t, st), f in aristas.items():
+        if s in G and d in G:
+            attrs = {k: f.get(k) for k in ("edge_type", "subtipo", "dirigida", "n_ops", "monto_total", "monto_max",
+                                           "fecha_desde", "fecha_hasta")}
+            try:
+                attrs["attrs"] = json.loads(f["attrs"]) if f.get("attrs") else {}
+            except (TypeError, ValueError):
+                attrs["attrs"] = {}
+            G.add_edge(s, d, key=f"{t}|{st}", **attrs)
+
+    # metricas locales del subgrafo
+    U = nx.Graph(G)
+    if U.number_of_nodes() > 2:
+        k = None if U.number_of_nodes() <= 300 else 150
+        bc = nx.betweenness_centrality(U, k=k, seed=1)
+    else:
+        bc = {n: 0.0 for n in U}
+    flujo_in, flujo_out = defaultdict(float), defaultdict(float)
+    for s, d, a in G.edges(data=True):
+        if a["edge_type"] == "TRANSFERENCIA" and a.get("monto_total"):
+            flujo_out[s] += a["monto_total"]
+            flujo_in[d] += a["monto_total"]
+    for n in G.nodes:
+        G.nodes[n]["sub_grado"] = U.degree(n) if n in U else 0
+        G.nodes[n]["sub_intermediacion"] = round(bc.get(n, 0.0), 4)
+        G.nodes[n]["sub_trf_in"] = flujo_in[n]
+        G.nodes[n]["sub_trf_out"] = flujo_out[n]
+    return G
+
+
+def _a_cytoscape(G: nx.MultiDiGraph) -> dict:
+    nodes = [{"data": {"id": n, **a}} for n, a in G.nodes(data=True)]
+    edges = []
+    for s, d, k, a in G.edges(keys=True, data=True):
+        edges.append({"data": {"id": f"{s}>{d}|{k}", "source": s, "target": d, **a}})
+    return {"nodes": nodes, "edges": edges}
+
+
+# ---------------------------------------------------------------------------
+# Otros endpoints
+# ---------------------------------------------------------------------------
+
+def eventos(src, dst, edge_type, desde, hasta, token=None) -> dict:
+    src, dst = normalizar_ids([src])[0], normalizar_ids([dst])[0]
+    if edge_type not in TIPOS:
+        raise ValueError("Tipo de arista no valido")
+    if edge_type in ESTRUCTURALES:
+        return {"eventos": [], "serie": [], "nota": "Relacion estructural: no tiene transacciones asociadas."}
+    desde, hasta = _fecha(desde), _fecha(hasta)
+    filtro = (f"src_id = '{src}' AND dst_id = '{dst}' AND edge_type = '{edge_type}' "
+              f"AND fecha BETWEEN DATE '{desde}' AND DATE '{hasta}'")
+    T = CFG.t("grafo_detalle_eventos")
+    R = repo()
+    ev = R.consultar(f"SELECT fecha_hora, monto, canal, detalle FROM {T} WHERE {filtro} "
+                     f"ORDER BY fecha_hora DESC LIMIT {CFG.max_eventos}", token)
+    serie = R.consultar(f"SELECT fecha, COUNT(*) AS n, SUM(monto) AS monto FROM {T} WHERE {filtro} "
+                        f"GROUP BY fecha ORDER BY fecha", token)
+    for e in ev:
+        try:
+            e["detalle"] = json.loads(e["detalle"]) if e.get("detalle") else {}
+        except ValueError:
+            pass
+    return {"eventos": ev, "serie": serie, "limite": CFG.max_eventos}
+
+
+def buscar(q: str, token=None) -> list[dict]:
+    q = (q or "").strip()
+    if len(q) < 3:
+        return []
+    limpio = re.sub(r"[^0-9A-Za-zÁÉÍÓÚÑáéíóúñ \-]", "", q).replace(".", "")
+    if not limpio:
+        return []
+    T = CFG.t("grafo_nodos")
+    return repo().consultar(
+        f"SELECT node_id, node_type, label, score_riesgo FROM {T} "
+        f"WHERE node_id LIKE '{limpio.upper()}%' OR lower(label) LIKE '%{limpio.lower()}%' "
+        f"ORDER BY score_riesgo DESC LIMIT 15", token)
+
+
+def meta(token=None) -> dict:
+    R = repo()
+    m = {f["clave"]: f["valor"] for f in R.consultar(f"SELECT clave, valor FROM {CFG.t('grafo_meta')}", token)}
+    for k in ("tipos_arista",):
+        if k in m:
+            m[k] = json.loads(m[k])
+    m["casos_demo"] = R.consultar(f"SELECT * FROM {CFG.t('grafo_casos_demo')} ORDER BY tipo, caso", token)
+    m["limites"] = {"max_saltos": CFG.max_saltos, "max_comercios": CFG.max_comercios, "max_nodos": CFG.max_nodos, "max_nodos_tope": CFG.max_nodos_tope,
+                    "max_vecinos": CFG.max_vecinos, "hub_grado": CFG.hub_grado}
+    m["backend"] = CFG.backend
+    m["auth"] = CFG.auth
+    return m

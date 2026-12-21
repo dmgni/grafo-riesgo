@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Red de Relaciones · PLA / Fraude</title>
+<link rel="stylesheet" href="/static/styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22%3E%3Ccircle cx=%225%22 cy=%226%22 r=%223%22 fill=%22%231d4ed8%22/%3E%3Ccircle cx=%2219%22 cy=%226%22 r=%223%22 fill=%22%231d4ed8%22/%3E%3Ccircle cx=%2212%22 cy=%2219%22 r=%223%22 fill=%22%231d4ed8%22/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="6" r="3"/><circle cx="19" cy="6" r="3"/><circle cx="12" cy="19" r="3"/><path d="M7.5 7.5l3 9M16.5 7.5l-3 9M8 6h8" stroke-width="1.6" fill="none"/></svg>
+    <span>Red de Relaciones</span><small>PLA · Fraude</small>
+  </div>
+  <div class="top-right">
+    <span id="badge-backend" class="badge"></span>
+    <span id="usuario" class="muted"></span>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- Panel de consulta -->
+  <aside class="panel left">
+    <form id="form" autocomplete="off" novalidate>
+      <label class="lbl" for="ids">RUT, lista de RUT o ID de nodo</label>
+      <textarea id="ids" rows="3" placeholder="12.345.678-9&#10;76.543.210-K, DEV-000123"></textarea>
+      <div class="buscador">
+        <input id="q" type="search" placeholder="Buscar por nombre o RUT…">
+        <div id="sugerencias" class="sugerencias"></div>
+      </div>
+
+      <label class="lbl" for="caso">Casos demo</label>
+      <select id="caso"><option value="">— Elegir un caso —</option></select>
+      <p id="caso-desc" class="hint"></p>
+
+      <label class="lbl">Saltos</label>
+      <div class="seg" id="saltos"></div>
+
+      <label class="lbl">Periodo de análisis</label>
+      <div class="fechas">
+        <input type="date" id="desde"><span>→</span><input type="date" id="hasta">
+      </div>
+      <div class="chips" id="rapidos">
+        <button type="button" data-dias="30">30 d</button>
+        <button type="button" data-dias="90">90 d</button>
+        <button type="button" data-dias="180">6 m</button>
+        <button type="button" data-dias="0">Todo</button>
+      </div>
+
+      <label class="lbl">Relaciones</label>
+      <div id="tipos" class="tipos"></div>
+
+      <details class="avanzado">
+        <summary>Opciones avanzadas</summary>
+        <div class="grid2">
+          <label>Máx. nodos<input type="number" id="max_nodos" min="10" step="50"></label>
+          <label>Vecinos por nodo<input type="number" id="max_vecinos" min="1" step="5"></label>
+          <label>Umbral hub (grado)<input type="number" id="hub_grado" min="5" step="10"></label>
+          <label>Comercios por nodo<input type="number" id="max_comercios" min="0" step="1"></label>
+          <label>Monto mínimo ($)<input type="number" id="monto_min" min="0" step="100000" value="0"></label>
+        </div>
+        <label class="check"><input type="checkbox" id="expandir_comercios"> Expandir a través de comercios</label>
+        <p class="hint">Los comercios y nodos con grado sobre el umbral se muestran pero no se expanden, para evitar que la red explote.</p>
+      </details>
+
+      <button id="btn-buscar" class="primary" type="submit">Ver red</button>
+      <div id="estado" class="estado"></div>
+    </form>
+  </aside>
+
+  <!-- Lienzo -->
+  <section class="canvas-wrap">
+    <div class="toolbar">
+      <select id="layout" title="Distribución">
+        <option value="cose">Fuerzas</option>
+        <option value="concentric">Concéntrico por salto</option>
+        <option value="breadthfirst">Jerárquico</option>
+        <option value="circle">Círculo</option>
+        <option value="grid">Grilla</option>
+      </select>
+      <button id="btn-fit" title="Ajustar a pantalla">Ajustar</button>
+      <label class="check sm"><input type="checkbox" id="chk-labels" checked> Etiquetas</label>
+      <label class="check sm"><input type="checkbox" id="chk-montos"> Montos</label>
+      <label class="slider sm" title="Atenúa los nodos con score menor">Score ≥ <input type="range" id="score-min" min="0" max="100" step="5" value="0"><b id="score-val">0</b></label>
+      <span class="sep"></span>
+      <button id="btn-png">PNG</button>
+      <button id="btn-csv">CSV</button>
+    </div>
+    <div id="cy"></div>
+    <div id="vacio" class="vacio">
+      <h2>Ingresa un RUT o elige un caso demo</h2>
+      <p>Pasa el cursor sobre nodos y relaciones para ver su detalle. Haz clic para fijar el detalle y doble clic en un nodo para expandirlo.</p>
+    </div>
+    <div id="stats" class="stats"></div>
+    <div id="leyenda" class="leyenda"></div>
+    <div id="tooltip" class="tooltip"></div>
+    <div id="cargando" class="cargando"><div class="spin"></div></div>
+  </section>
+
+  <!-- Detalle -->
+  <aside class="panel right" id="detalle">
+    <div class="det-vacio">
+      <h3>Detalle</h3>
+      <p class="muted">Selecciona un nodo o una relación.</p>
+    </div>
+  </aside>
+</main>
+
+<script src="/static/vendor/cytoscape.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
