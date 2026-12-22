@@ -22,7 +22,8 @@ assert PRINCIPAL, "Completa el widget 'principal'"
 
 # COMMAND ----------
 
-TABLAS = ["grafo_nodos", "grafo_adyacencia", "grafo_detalle_eventos", "grafo_meta", "grafo_casos_demo"]
+TABLAS = ["grafo_nodos", "grafo_adyacencia", "grafo_detalle_eventos", "grafo_meta", "grafo_casos_demo",
+          "grafo_patrones", "grafo_patrones_nodos"]
 sentencias = [f"GRANT USE CATALOG ON CATALOG `{CAT}` TO `{PRINCIPAL}`",
               f"GRANT USE SCHEMA ON SCHEMA `{CAT}`.`{ESQ}` TO `{PRINCIPAL}`"]
 sentencias += [f"GRANT SELECT ON TABLE `{CAT}`.`{ESQ}`.`{t}` TO `{PRINCIPAL}`" for t in TABLAS]

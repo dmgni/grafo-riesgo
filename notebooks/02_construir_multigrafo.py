@@ -9,14 +9,20 @@
 # MAGIC | `grafo_nodos` | Personas, empresas, dispositivos y comercios con atributos, features, métricas de red y score | `node_id` |
 # MAGIC | `grafo_adyacencia` | Índice de la app: aristas en ambos sentidos, máx. `max_vecinos_indice` vecinos por nodo, sin nodos excluidos | `node_id` |
 # MAGIC | `grafo_exclusiones` | Nodos que no se exploran (cuentas propias del banco, recaudadores...). La mantiene el área | — |
+# MAGIC | `grafo_patrones` | Hallazgos de la búsqueda de patrones (anillos, mulas, retorno vía filial, empresa de familiar) | — |
+# MAGIC | `grafo_patrones_nodos` | Hallazgos por nodo, para la app | `node_id` |
 # MAGIC | `grafo_auditoria` | Quién consultó qué en la app | — |
 # MAGIC | `grafo_meta`, `grafo_casos_demo` | Metadatos para la app | — |
 # MAGIC
 # MAGIC **Modo `incremental`**: reprocesa desde el inicio del mes de (última fecha cargada − `dias_reproceso`) y reemplaza
 # MAGIC solo esas filas con Delta `replaceWhere`; es idempotente. Usar `completo` la primera vez o tras cambiar la lógica.
 # MAGIC
-# MAGIC **Motor de métricas**: `graphframes` requiere un cluster clásico con Databricks Runtime ML (no corre en serverless).
-# MAGIC `auto` usa GraphFrames si está disponible y si no networkx en el driver (solo para volúmenes de PoC).
+# MAGIC **Motor de métricas**: `spark` (por defecto) calcula PageRank ponderado por monto y comunidades (Label Propagation
+# MAGIC ponderado) con DataFrames: corre en serverless y escala. `networkx` sirve para comparar en volúmenes de PoC y
+# MAGIC `graphframes` (sin pesos) requiere cluster clásico con Databricks Runtime ML.
+# MAGIC
+# MAGIC **Motor de patrones**: busca los motivos del catálogo `PATRONES` (`src/grafo_riesgo/patrones.py`) y escribe
+# MAGIC `grafo_patrones` y `grafo_patrones_nodos`. `spark` corre en serverless; `graphframes` usa `GraphFrame.find`.
 # MAGIC
 # MAGIC **Para el banco** solo cambia la celda de *Fuentes*: se reemplaza `FuentesSinteticas` por una subclase que lea las
 # MAGIC tablas reales (plantilla en `src/grafo_riesgo/fuentes_banco_plantilla.py`). El resto del notebook y la app no cambian.
@@ -31,7 +37,8 @@ dbutils.widgets.text("catalogo", "workspace", "Catálogo")
 dbutils.widgets.text("esquema", "grafo_pla", "Esquema")
 dbutils.widgets.dropdown("modo", "completo", ["completo", "incremental"], "Modo de carga")
 dbutils.widgets.text("dias_reproceso", "3", "Días a reprocesar (incremental)")
-dbutils.widgets.dropdown("motor_metricas", "auto", ["auto", "graphframes", "networkx", "ninguno"], "Motor PageRank/comunidades")
+dbutils.widgets.dropdown("motor_metricas", "spark", ["spark", "networkx", "graphframes", "ninguno"], "Motor PageRank/comunidades")
+dbutils.widgets.dropdown("motor_patrones", "spark", ["spark", "graphframes", "ninguno"], "Motor búsqueda de patrones")
 dbutils.widgets.text("max_vecinos_indice", "500", "Máx. vecinos por nodo en el índice de la app")
 dbutils.widgets.text("ventana_dias", "90", "Ventana features (días)")
 dbutils.widgets.text("umbral_fraccionamiento", "5000000", "Umbral pitufeo (CLP)")
@@ -71,6 +78,7 @@ info = pipeline_completo(
     modo=dbutils.widgets.get("modo"),
     dias_reproceso=int(dbutils.widgets.get("dias_reproceso")),
     motor_metricas=dbutils.widgets.get("motor_metricas"),
+    motor_patrones=dbutils.widgets.get("motor_patrones"),
     max_vecinos_indice=int(dbutils.widgets.get("max_vecinos_indice")),
     ventana_dias=int(dbutils.widgets.get("ventana_dias")),
     umbral_fraccionamiento=float(dbutils.widgets.get("umbral_fraccionamiento")),

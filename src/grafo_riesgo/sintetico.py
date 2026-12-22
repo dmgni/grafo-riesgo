@@ -313,6 +313,7 @@ class GeneradorSintetico:
         pers = self.personas
         n = len(pers)
         no_cli = {c["rut"] for c in self.no_clientes}
+        alta = {c["rut"]: c["fecha_alta"] for c in self.clientes if c.get("fecha_alta")}
         # circulos sociales: familia + contactos al azar (sesgo por comuna)
         por_comuna: dict[str, list[int]] = {}
         for i, p in enumerate(pers):
@@ -368,8 +369,10 @@ class GeneradorSintetico:
                         c = self.comercios[int(kk)]
                         self._compra(self._fecha_rand(mes, fin_mes), p["rut"], tipo, c,
                                      c["monto_medio"] * r.lognormal(0, 0.5))
-            # sesiones (logins)
+            # sesiones (logins): solo desde que el RUT es cliente
             for rut, devs in self.dispositivos_de.items():
+                if alta.get(rut) and fin_mes.date() < alta[rut]:
+                    continue
                 for d in devs:
                     for _ in range(r.poisson(2.0)):
                         self._sesion(self._fecha_rand(mes, fin_mes), rut, d,
@@ -455,7 +458,8 @@ class GeneradorSintetico:
                 self._compra(self._fecha_rand(datetime(2026, 11, 3), datetime(2026, 11, 9)), p["rut"], "TC", c,
                              float(r.integers(400_000, 1_500_000)))
             for _ in range(int(r.integers(3, 6))):
-                self._sesion(self._fecha_rand(datetime(2026, 6, 1), self.t1), p["rut"], dev, ip="179.60.150.22",
+                self._sesion(self._fecha_rand(datetime.combine(p["fecha_alta"], datetime.min.time()), self.t1), p["rut"], dev,
+                             ip="179.60.150.22",
                              tipo="Movil", so="Android")
         for a, b in zip(ruts, ruts[1:]):
             if r.random() < 0.5:

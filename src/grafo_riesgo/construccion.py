@@ -253,7 +253,7 @@ def construir_aristas(spark: SparkSession, D: Destino, fuentes: Fuentes, modo: s
 
 def construir_nodos(spark: SparkSession, D: Destino, fuentes: Fuentes, fecha_ref: str, ventana_dias: int = 90,
                     umbral_fraccionamiento: float = 5_000_000, hub_grado: int = 150,
-                    motor_metricas: str = "auto", max_vecinos_indice: int = 500) -> DataFrame:
+                    motor_metricas: str = "spark", max_vecinos_indice: int = 500) -> DataFrame:
     A = spark.table(D.t("grafo_aristas")).where("grano <> 'MES'")  # DIA + ESTATICO: sin doble conteo
     E = spark.table(D.t("grafo_detalle_eventos"))
     cli = fuentes.clientes()
@@ -371,7 +371,7 @@ def construir_nodos(spark: SparkSession, D: Destino, fuentes: Fuentes, fecha_ref
 
     # --- metricas de red ----------------------------------------------------
     if motor_metricas != "ninguno":
-        met = metricas_red(spark, A, motor_metricas)
+        met = metricas_red(spark, A, motor_metricas, D)
         if met is not None:
             nodos = nodos.join(met, "node_id", "left")
     for c, tipo in (("pagerank_trf", "double"), ("comunidad", "long"), ("tam_comunidad", "long")):
@@ -381,7 +381,17 @@ def construir_nodos(spark: SparkSession, D: Destino, fuentes: Fuentes, fecha_ref
     nodos = agregar_score(nodos)
     nodos = nodos.withColumn("fecha_ref_features", ref).withColumn("ventana_dias", F.lit(ventana_dias))
     D.escribir(spark, nodos, "grafo_nodos", cluster_by=["node_id"])
-    return nodos
+    limpiar_temporales(spark, D)
+    return spark.table(D.t("grafo_nodos"))
+
+
+TEMPORALES = ["tmp_grafo_pr_aristas", "tmp_grafo_pr_vertices", "tmp_grafo_pr_0", "tmp_grafo_pr_1",
+              "tmp_grafo_lp_aristas", "tmp_grafo_lp_0", "tmp_grafo_lp_1", "tmp_grafo_metricas"]
+
+
+def limpiar_temporales(spark: SparkSession, D: Destino):
+    for t in TEMPORALES:
+        spark.sql(f"DROP TABLE IF EXISTS {D.t(t)}")
 
 
 def agregar_score(nodos: DataFrame) -> DataFrame:
@@ -428,33 +438,102 @@ def agregar_score(nodos: DataFrame) -> DataFrame:
     return nodos.withColumn("score_riesgo", F.least(F.lit(100), puntos).cast("int")).withColumn("motivos_riesgo", motivos)
 
 
-def metricas_red(spark: SparkSession, A: DataFrame, motor: str = "auto", max_aristas_networkx: int = 3_000_000):
+def metricas_red(spark: SparkSession, A: DataFrame, motor: str = "spark", D: Destino | None = None,
+                 max_aristas_networkx: int = 3_000_000, iter_pagerank: int = 30, iter_comunidades: int = 8):
     """PageRank sobre transferencias y comunidades sobre el grafo sin compras (los comercios
     conectan a todos y arruinan las comunidades).
 
-    motor: 'graphframes' (escala banco; requiere cluster clasico con Databricks Runtime ML o la
-           libreria graphframes instalada; no corre en serverless porque usa una JAR),
-           'networkx' (en el driver, solo PoC), 'auto' (graphframes si esta, si no networkx
-           mientras el grafo sea chico) o 'ninguno'.
+    Pesos (iguales en todos los motores ponderados):
+      * PageRank: monto total historico de cada par ordenante -> beneficiario.
+      * Comunidades: n de tipos de relacion distintos entre el par (transferencia + familiar = 2).
+
+    motor:
+      'spark' (por defecto, recomendado): PageRank ponderado y Label Propagation ponderado escritos
+              con DataFrames. Corre en serverless y en clusters, y escala a cientos de millones de
+              aristas (cada iteracion es un join + agregacion).
+      'networkx': en el driver (PageRank ponderado + Louvain). Solo volumenes de PoC; sirve para
+              comparar contra 'spark'.
+      'graphframes': algoritmos de la libreria, SIN pesos (cada par cuenta igual). Requiere cluster
+              clasico con Runtime ML. Se mantiene como alternativa.
+      'auto' = 'spark'. 'ninguno' = no calcula.
     """
     base = (A.where("edge_type NOT LIKE 'COMPRA_%'")
             .groupBy("src_id", "dst_id", "edge_type")
             .agg(F.sum(F.coalesce("monto_total", F.lit(1.0))).alias("w")))
-    if motor in ("graphframes", "auto"):
-        try:
-            return _metricas_graphframes(spark, base)
-        except Exception as e:  # noqa: BLE001
-            if motor == "graphframes":
-                raise
-            print(f"[metricas_red] GraphFrames no disponible ({type(e).__name__}); se intenta networkx")
+    if motor in ("spark", "auto"):
+        return _metricas_spark(spark, base, D, iter_pagerank, iter_comunidades)
+    if motor == "graphframes":
+        return _metricas_graphframes(spark, base)
     n = base.count()
     if n > max_aristas_networkx:
-        print(f"[metricas_red] {n:,} aristas: demasiado para networkx en el driver. Usa motor='graphframes'.")
+        print(f"[metricas_red] {n:,} aristas: demasiado para networkx en el driver. Usa motor='spark'.")
         return None
     return _metricas_networkx(spark, base)
 
 
+def _materializar(spark: SparkSession, D: Destino | None, df: DataFrame, nombre: str) -> DataFrame:
+    """Corta el linaje entre iteraciones escribiendo una tabla temporal (funciona en serverless,
+    donde no hay checkpoint de RDD)."""
+    if D is None:
+        return df.cache()
+    D.escribir(spark, df, nombre, optimizar=False)
+    return spark.table(D.t(nombre))
+
+
+def _metricas_spark(spark: SparkSession, base: DataFrame, D: Destino | None, iter_pr: int, iter_lp: int,
+                    amortiguacion: float = 0.85, peso_propio: float = 0.5) -> DataFrame:
+    # ---------- PageRank ponderado por monto (iteracion de potencias) ----------
+    trf = (base.where("edge_type = 'TRANSFERENCIA'").groupBy("src_id", "dst_id").agg(F.sum("w").alias("w"))
+           .where("src_id <> dst_id"))
+    salida = trf.groupBy("src_id").agg(F.sum("w").alias("w_salida"))
+    E = _materializar(spark, D, trf.join(salida, "src_id")
+                      .select("src_id", "dst_id", (F.col("w") / F.col("w_salida")).alias("p")), "tmp_grafo_pr_aristas")
+    V = _materializar(spark, D, trf.select(F.col("src_id").alias("id")).union(trf.select(F.col("dst_id").alias("id")))
+                      .distinct()
+                      .join(salida.select(F.col("src_id").alias("id"), F.lit(False).alias("sin_salida")), "id", "left")
+                      .select("id", F.col("sin_salida").isNull().alias("sin_salida")), "tmp_grafo_pr_vertices")
+    n = V.count()
+    if n:
+        pr = V.select("id", "sin_salida", F.lit(1.0 / n).alias("pr"))
+        for i in range(iter_pr):
+            colgante = pr.where("sin_salida").agg(F.sum("pr")).first()[0] or 0.0  # masa de nodos sin salida
+            aporte = (E.join(pr.select(F.col("id").alias("src_id"), "pr"), "src_id")
+                      .groupBy(F.col("dst_id").alias("id")).agg(F.sum(F.col("pr") * F.col("p")).alias("a")))
+            pr = (V.join(aporte, "id", "left")
+                  .select("id", "sin_salida",
+                          ((1 - amortiguacion) / n + amortiguacion * (F.coalesce("a", F.lit(0.0)) + colgante / n)).alias("pr")))
+            pr = _materializar(spark, D, pr, f"tmp_grafo_pr_{i % 2}")
+        pr = pr.select(F.col("id").alias("node_id"), (F.col("pr") * n).alias("pagerank_trf"))  # 1 = promedio
+    else:
+        pr = spark.createDataFrame([], "node_id string, pagerank_trf double")
+
+    # ---------- Label Propagation ponderado (comunidades) ----------
+    pares = (base.select(F.least("src_id", "dst_id").alias("a"), F.greatest("src_id", "dst_id").alias("b"), "edge_type")
+             .where("a <> b").groupBy("a", "b").agg(F.countDistinct("edge_type").cast("double").alias("w")))
+    U = _materializar(spark, D, pares.select(F.col("a").alias("u"), F.col("b").alias("v"), "w")
+                      .union(pares.select(F.col("b").alias("u"), F.col("a").alias("v"), "w")), "tmp_grafo_lp_aristas")
+    etiquetas = U.select(F.col("u").alias("id")).distinct().withColumn("label", F.col("id"))
+    from pyspark.sql.window import Window
+    w_mejor = Window.partitionBy("id").orderBy(F.desc("peso"), "label")
+    for i in range(iter_lp):
+        # cada nodo adopta la etiqueta con mayor peso entre sus vecinos (+ su propia etiqueta con peso 0,5
+        # para estabilizar y evitar oscilaciones); empates -> la etiqueta menor
+        votos = (U.join(etiquetas.select(F.col("id").alias("v"), "label"), "v")
+                 .select(F.col("u").alias("id"), "label", "w")
+                 .unionByName(etiquetas.select("id", "label", F.lit(peso_propio).alias("w")))
+                 .groupBy("id", "label").agg(F.sum("w").alias("peso")))
+        etiquetas = votos.withColumn("r", F.row_number().over(w_mejor)).where("r = 1").select("id", "label")
+        etiquetas = _materializar(spark, D, etiquetas, f"tmp_grafo_lp_{i % 2}")
+    tam = etiquetas.groupBy("label").agg(F.count("*").alias("tam_comunidad"))
+    num = tam.withColumn("comunidad", F.row_number().over(Window.orderBy(F.desc("tam_comunidad"), "label")) - 1)
+    com = etiquetas.join(num, "label").select(F.col("id").alias("node_id"), F.col("comunidad").cast("long"),
+                                              F.col("tam_comunidad").cast("long"))
+    out = com.join(pr, "node_id", "outer").select("node_id", "pagerank_trf", "comunidad", "tam_comunidad")
+    return _materializar(spark, D, out, "tmp_grafo_metricas")
+
+
 def _metricas_graphframes(spark: SparkSession, base: DataFrame) -> DataFrame:
+    """Alternativa con la libreria GraphFrames. Ojo: sus PageRank y Label Propagation no usan pesos."""
     from graphframes import GraphFrame  # noqa: F401  (Databricks Runtime ML la incluye)
 
     e_all = base.select(F.col("src_id").alias("src"), F.col("dst_id").alias("dst"), "edge_type")
@@ -542,6 +621,15 @@ def preparar_tablas_auxiliares(spark: SparkSession, D: Destino):
     """Crea (si no existen) la tabla de exclusiones y la de auditoria de la app."""
     if not D.existe(spark, "grafo_exclusiones"):
         D.escribir(spark, spark.createDataFrame([], "node_id string, motivo string, fecha_alta date"), "grafo_exclusiones")
+    if not D.existe(spark, "grafo_patrones"):
+        D.escribir(spark, spark.createDataFrame(
+            [], "id_hallazgo string, patron string, titulo string, tipo string, descripcion string, nodo_principal string, "
+                "nodos array<string>, n_nodos int, monto double, fecha_desde date, fecha_hasta date, detalle string, "
+                "fecha_deteccion date, ventana_dias int"), "grafo_patrones")
+    if not D.existe(spark, "grafo_patrones_nodos"):
+        D.escribir(spark, spark.createDataFrame(
+            [], "node_id string, id_hallazgo string, patron string, titulo string, tipo string, rol string"),
+            "grafo_patrones_nodos")
     if not D.existe(spark, "grafo_auditoria"):
         D.escribir(spark, spark.createDataFrame(
             [], "ts timestamp, usuario string, accion string, ids string, parametros string, "
@@ -566,14 +654,17 @@ def escribir_meta(spark: SparkSession, D: Destino, info: dict):
 
 def pipeline_completo(spark: SparkSession, D: Destino, fuentes: Fuentes | None = None, modo: str = "completo",
                       dias_reproceso: int = 3, ventana_dias: int = 90, umbral_fraccionamiento: float = 5_000_000,
-                      hub_grado: int = 150, max_vecinos_indice: int = 500, motor_metricas: str = "auto",
-                      fecha_ref: str | None = None) -> dict:
+                      hub_grado: int = 150, max_vecinos_indice: int = 500, motor_metricas: str = "spark",
+                      motor_patrones: str = "spark", fecha_ref: str | None = None) -> dict:
     fuentes = fuentes or FuentesSinteticas(spark, D)
     preparar_tablas_auxiliares(spark, D)
     info = construir_aristas(spark, D, fuentes, modo, dias_reproceso)
     construir_nodos(spark, D, fuentes, fecha_ref or info["fecha_max"], ventana_dias, umbral_fraccionamiento, hub_grado,
                     motor_metricas, max_vecinos_indice)
     construir_adyacencia(spark, D, max_vecinos_indice)
+    if motor_patrones != "ninguno":
+        from .patrones import detectar_patrones
+        info["patrones"] = detectar_patrones(spark, D, fecha_ref or info["fecha_max"], ventana_dias, motor_patrones)
     info.update(ventana_dias=str(ventana_dias), hub_grado=str(hub_grado), umbral_fraccionamiento=str(umbral_fraccionamiento),
                 max_vecinos_indice=str(max_vecinos_indice))
     escribir_meta(spark, D, info)

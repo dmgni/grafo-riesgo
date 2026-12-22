@@ -25,7 +25,8 @@ from .config import CFG
 
 log = logging.getLogger("grafo.datos")
 
-TABLAS_APP = ("grafo_nodos", "grafo_adyacencia", "grafo_detalle_eventos", "grafo_meta", "grafo_casos_demo")
+TABLAS_APP = ("grafo_nodos", "grafo_adyacencia", "grafo_detalle_eventos", "grafo_meta", "grafo_casos_demo",
+              "grafo_patrones", "grafo_patrones_nodos")
 import json  # noqa: E402
 
 
@@ -36,7 +37,11 @@ def _limpiar(v):
         return v.isoformat()
     if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
         return None
-    if hasattr(v, "item"):  # numpy
+    if type(v).__name__ == "ndarray":  # arrays de Databricks SQL llegan como numpy
+        return [_limpiar(x) for x in v.tolist()]
+    if isinstance(v, (list, tuple)):
+        return [_limpiar(x) for x in v]
+    if hasattr(v, "item"):  # numpy escalar
         return _limpiar(v.item())
     return v
 
@@ -144,7 +149,7 @@ class StatementRepo:
     abiertas; lo usa el notebook de prueba de carga para medir con el mismo codigo de la app."""
 
     _TIPOS = {"INT": int, "LONG": int, "BIGINT": int, "SHORT": int, "BYTE": int, "DOUBLE": float, "FLOAT": float,
-              "DECIMAL": float, "BOOLEAN": lambda v: v.lower() == "true"}
+              "DECIMAL": float, "BOOLEAN": lambda v: v.lower() == "true", "ARRAY": json.loads}
 
     def __init__(self, warehouse_id: str, cliente=None):
         from databricks.sdk import WorkspaceClient

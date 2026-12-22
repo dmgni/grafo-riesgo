@@ -20,7 +20,9 @@ variables:
     description: completo | incremental
     default: completo
   motor_metricas:
-    default: auto
+    default: spark
+  motor_patrones:
+    default: spark
 
 resources:
   apps:
@@ -49,6 +51,7 @@ resources:
               esquema: ${var.esquema}
               modo: ${var.modo}
               motor_metricas: ${var.motor_metricas}
+              motor_patrones: ${var.motor_patrones}
         - task_key: permisos_app
           depends_on:
             - task_key: construir_multigrafo
@@ -87,6 +90,7 @@ targets:
                   esquema: ${var.esquema}
                   modo: ${var.modo}
               motor_metricas: ${var.motor_metricas}
+              motor_patrones: ${var.motor_patrones}
             - task_key: permisos_app
               depends_on:
                 - task_key: construir_multigrafo
@@ -106,13 +110,15 @@ targets:
       catalogo: <catalogo_riesgo>
       esquema: grafo_pla
       modo: incremental          # la primera carga ejecutarla una vez con --var modo=completo
-      motor_metricas: graphframes
+      motor_metricas: spark       # ponderado; corre tambien en serverless
+      motor_patrones: spark       # o graphframes (validar antes que coincidan con el notebook 06)
     # run_as:
     #   service_principal_name: <sp-de-despliegue>
     resources:
       jobs:
         construir_grafo:
-          # GraphFrames necesita cluster clasico con Runtime ML (serverless no admite JAR)
+          # Cluster clasico con Runtime ML: necesario solo si motor_patrones/motor_metricas = graphframes
+          # (serverless no admite JAR). Con 'spark' en ambos se puede quitar y usar serverless.
           job_clusters:
             - job_cluster_key: grafo
               new_cluster:
@@ -131,6 +137,8 @@ targets:
                   esquema: ${var.esquema}
                   modo: ${var.modo}
                   motor_metricas: ${var.motor_metricas}
+                  motor_patrones: ${var.motor_patrones}
+              motor_patrones: ${var.motor_patrones}
             - task_key: permisos_app
               depends_on:
                 - task_key: construir_multigrafo

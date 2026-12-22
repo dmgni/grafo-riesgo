@@ -25,6 +25,10 @@ Fuentes (tablas del banco)                    Tablas grafo_* (Delta, Unity Catal
 | `notebooks/01_datos_sinteticos.py` | Crea las tablas fuente sintéticas (solo PoC) |
 | `notebooks/02_construir_multigrafo.py` | Construye el grafo (lo que se programa a diario en el banco) |
 | `notebooks/03_permisos_app.py` | GRANT de lectura sobre `grafo_*` (y escritura en `grafo_auditoria`) para la app |
+| `notebooks/06_patrones.py` | Hallazgos de la búsqueda de patrones, validación contra casos plantados, catálogo y laboratorio para probar motivos |
+| `src/grafo_riesgo/patrones.py` | Motor de motivos (spark o GraphFrames) y catálogo de patrones |
+| `notebooks/05_explorar_datos.py` | Exploración de solo lectura: fuentes, casos plantados, grafo, score y la red de un RUT |
+| `docs/DOCUMENTACION_TECNICA.md` | Qué se construyó, cada grafo y tabla, features, reglas del score, funciones, cómo adaptarlo y extenderlo |
 | `notebooks/04_prueba_carga.py` | Multiplica los datos y mide p50/p95 de la app contra el warehouse, con concurrencia |
 | `src/grafo_riesgo/escala.py` | Generador de volumen en Spark (factor ×N, comercios compartidos como hubs reales) |
 | `app/` | Databricks App (FastAPI + Cytoscape.js incluido localmente, sin CDN) |
@@ -66,7 +70,8 @@ El diseño separa tres capas, cada una con el cómputo que le corresponde:
 | Capa | Qué hace | Cómputo | Cómo escala |
 |---|---|---|---|
 | **Construcción** (diaria) | Fuentes → eventos, aristas, nodos, índice | Job Spark (Photon) | `modo=incremental`: reprocesa solo desde el mes de (última fecha − `dias_reproceso`) con Delta `replaceWhere`; idempotente |
-| **Métricas globales** (semanal o diaria) | PageRank, comunidades | GraphFrames en cluster clásico con Runtime ML | Algoritmos distribuidos; networkx queda solo para la PoC y se desactiva solo sobre 3 millones de aristas |
+| **Métricas globales** (diaria) | PageRank ponderado, comunidades | Spark (serverless o cluster) | Iteraciones de joins y agregaciones sobre DataFrames; networkx queda solo para comparar en la PoC |
+| **Patrones** (diaria) | Motivos: anillos, mulas, retorno vía filial, empresa de familiar | Spark o GraphFrames | Filtros por arista antes de unir, sin hubs, sobre la ventana del job |
 | **Consulta** (interactiva) | Red de un RUT a k saltos | SQL warehouse (+ Lakebase si hace falta) | Ver abajo |
 
 **Capa de consulta: por qué no explota**
@@ -155,8 +160,8 @@ para el informe.
 3. **Autorización**: pasar a `GRAFO_AUTH: usuario` y habilitar `user_api_scopes: [sql]`. Así cada consulta se ejecuta
    con la identidad del analista, Unity Catalog aplica sus permisos (por ejemplo, máscaras de columna sobre nombres o
    montos) y `system.query.history` deja la traza por persona. La app además escribe `grafo_auditoria`.
-4. **Escala**: primera carga con `modo=completo`, luego el job diario en `incremental` con `motor_metricas=graphframes`
-   en el cluster clásico que ya define el target `banco`. Cargar `grafo_exclusiones` con el área y correr el
+4. **Escala**: primera carga con `modo=completo`, luego el job diario en `incremental` con `motor_metricas=spark` y `motor_patrones=spark` (o `graphframes` en el cluster
+   clásico que define el target `banco`, validando antes con el notebook 06). Cargar `grafo_exclusiones` con el área y correr el
    notebook 04 sobre datos reales antes de abrir la app a los analistas. Hoy `grafo_adyacencia` se reconstruye
    completa en cada carga (es la que aplica el tope de vecinos); si ese paso pesa demasiado, se puede volver
    incremental por nodo afectado.

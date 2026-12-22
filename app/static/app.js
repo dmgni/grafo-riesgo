@@ -3,7 +3,7 @@
 "use strict";
 
 const $ = (s) => document.querySelector(s);
-const ESTADO = { meta: null, saltos: 2, ultimoPedido: null, seleccion: null };
+const ESTADO = { meta: null, saltos: 2, ultimoPedido: null, seleccion: null, colorPor: "ventana" };
 
 const TIPO_NODO = {
   PERSONA:     { forma: "ellipse",         fondo: "#dbeafe", borde: "#3b82f6", nombre: "Persona" },
@@ -56,8 +56,8 @@ const cy = cytoscape({
     { selector: "node", style: {
         "shape": (n) => (TIPO_NODO[n.data("node_type")] || TIPO_NODO.DESCONOCIDO).forma,
         "background-color": (n) => (TIPO_NODO[n.data("node_type")] || TIPO_NODO.DESCONOCIDO).fondo,
-        "border-color": (n) => (n.data("score_riesgo") >= 30 ? colorScore(n.data("score_riesgo")) : (TIPO_NODO[n.data("node_type")] || TIPO_NODO.DESCONOCIDO).borde),
-        "border-width": (n) => (n.data("score_riesgo") >= 60 ? 5 : n.data("score_riesgo") >= 30 ? 3.5 : 1.5),
+        "border-color": (n) => (n.data("_score") >= 30 ? colorScore(n.data("_score")) : (TIPO_NODO[n.data("node_type")] || TIPO_NODO.DESCONOCIDO).borde),
+        "border-width": (n) => (n.data("_score") >= 60 ? 5 : n.data("_score") >= 30 ? 3.5 : 1.5),
         "width": (n) => tamNodo(n), "height": (n) => tamNodo(n),
         "label": "data(_label)", "font-size": 9, "color": "#1f2937",
         "text-valign": "bottom", "text-margin-y": 3, "text-wrap": "wrap", "text-max-width": 110,
@@ -82,6 +82,13 @@ const cy = cytoscape({
     { selector: ".bajo-score", style: { "opacity": 0.18 } },
     { selector: "node:selected", style: { "overlay-color": "#1d4ed8", "overlay-opacity": 0.15 } },
     { selector: "edge:selected", style: { "width": (e) => e.data("_ancho") + 2.5, "opacity": 1 } },
+    { selector: "node.marcado", style: {
+        "underlay-color": "#facc15", "underlay-padding": 9, "underlay-opacity": 0.55, "underlay-shape": "ellipse",
+        "font-weight": "bold",
+    }},
+    { selector: "node.en-patron", style: {
+        "underlay-color": "#9333ea", "underlay-padding": 8, "underlay-opacity": 0.35, "underlay-shape": "ellipse",
+    }},
     { selector: ".sin-etiqueta", style: { "label": "" } },
   ],
 });
@@ -96,8 +103,10 @@ function tamNodo(n) {
 function prepararElementos(data) {
   const montos = data.edges.map((e) => e.data.monto_total || 0).filter((x) => x > 0);
   const maxLog = Math.log10(Math.max(10, ...montos));
+  const campo = ESTADO.colorPor === "periodo" ? "score_periodo" : "score_riesgo";
   data.nodes.forEach((n) => {
     const d = n.data;
+    d._score = d[campo] ?? d.score_riesgo ?? 0;
     const corto = (d.label || d.id).length > 26 ? (d.label || d.id).slice(0, 25) + "…" : d.label || d.id;
     d._label = d.node_type === "PERSONA" || d.node_type === "EMPRESA" ? `${corto}\n${d.id}` : corto;
   });
@@ -134,10 +143,14 @@ function filas(pares) {
 }
 function htmlNodo(d) {
   const t = TIPO_NODO[d.node_type] || TIPO_NODO.DESCONOCIDO;
-  let pares = [["Score riesgo", `<b style="color:${colorScore(d.score_riesgo)}">${d.score_riesgo ?? 0}</b>`]];
+  const sp = d.score_periodo ?? 0;
+  let pares = [["Score 90 días", `<b style="color:${colorScore(d.score_riesgo)}">${d.score_riesgo ?? 0}</b>`],
+               ["Score del periodo", `<b style="color:${colorScore(sp)}">${sp}</b>${d.p_parcial ? " <i>(parcial)</i>" : ""}`]];
   if (d.node_type === "PERSONA" || d.node_type === "EMPRESA") {
     pares.push(["Cliente", d.es_cliente ? "Sí" : "No"], ["Segmento", esc(d.segmento)],
       [d.node_type === "PERSONA" ? "Edad" : "Antigüedad", d.node_type === "PERSONA" ? d.edad : d.antiguedad_empresa_meses != null ? d.antiguedad_empresa_meses + " meses" : null],
+      ["Trf. entrantes periodo", d.p_trf_in_n ? `${num(d.p_trf_in_n)} · ${clp(d.p_trf_in_monto)}` : "—"],
+      ["Trf. salientes periodo", d.p_trf_out_n ? `${num(d.p_trf_out_n)} · ${clp(d.p_trf_out_monto)}` : "—"],
       [`Trf. entrantes ${ESTADO.meta?.ventana_dias || ""}d`, d.trf_in_n ? `${num(d.trf_in_n)} · ${clp(d.trf_in_monto)}` : "—"],
       [`Trf. salientes ${ESTADO.meta?.ventana_dias || ""}d`, d.trf_out_n ? `${num(d.trf_out_n)} · ${clp(d.trf_out_monto)}` : "—"],
       ["Dispositivos", d.n_dispositivos], ["Empresas vinc.", d.n_empresas_vinculadas || null]);
@@ -152,8 +165,10 @@ function htmlNodo(d) {
   pares.push(["Salto", d.salto >= 0 ? d.salto : "contexto"]);
   if (d.vecinos_ocultos) pares.push(["Vecinos ocultos", `${num(d.vecinos_ocultos)} (tope)`]);
   if (d.no_expandido) pares.push(["", "<i>Hub: no se expandió</i>"]);
+  if (d.patrones?.length) pares.push(["Patrones", `<b style="color:#c084fc">${d.patrones.map((p) => esc(p.titulo)).join("<br>")}</b>`]);
   if (d.indice_truncado) pares.push(["", `<i>Índice limitado a sus ${ESTADO.meta?.max_vecinos_indice || ""} vecinos principales</i>`]);
-  const mot = d.motivos_riesgo ? `<div class="motivos">⚑ ${esc(d.motivos_riesgo).replaceAll(" | ", "<br>⚑ ")}</div>` : "";
+  const motTxt = ESTADO.colorPor === "periodo" ? d.motivos_periodo : d.motivos_riesgo;
+  const mot = motTxt ? `<div class="motivos">⚑ ${esc(motTxt).replaceAll(" | ", "<br>⚑ ")}</div>` : "";
   return `<div class="t">${esc(d.label)}</div><div class="s">${t.nombre} · ${esc(d.id)}</div>${filas(pares)}${mot}`;
 }
 function htmlArista(d) {
@@ -202,6 +217,10 @@ const det = $("#detalle");
 function limpiarDetalle() { det.innerHTML = `<div class="det-vacio"><h3>Detalle</h3><p class="muted">Selecciona un nodo o una relación.</p></div>`; }
 
 const ETIQUETAS = {
+  p_trf_in_n: "Trf. entrantes (n)", p_trf_in_monto: "Trf. entrantes ($)", p_trf_in_contrapartes: "Contrapartes entrantes",
+  p_trf_out_n: "Trf. salientes (n)", p_trf_out_monto: "Trf. salientes ($)", p_trf_out_contrapartes: "Contrapartes salientes",
+  p_ratio_pasamanos: "Ratio pasamanos", p_bajo_umbral_n: "Entrantes bajo umbral (n)", p_bajo_umbral_origenes: "Orígenes bajo umbral",
+  p_compras_tc_monto: "Compras TC ($)", p_compras_td_monto: "Compras TD ($)", p_dispositivo_n_ruts: "RUT que lo usaron",
   node_id: "ID", node_type: "Tipo", rut: "RUT", es_cliente: "Cliente", segmento: "Segmento", comuna: "Comuna", region: "Región",
   actividad: "Actividad", renta_estimada: "Renta estimada", es_pep: "PEP", en_lista_restrictiva: "Lista restrictiva", edad: "Edad",
   antiguedad_empresa_meses: "Antigüedad empresa (meses)", antiguedad_cliente_meses: "Antigüedad cliente (meses)",
@@ -225,6 +244,10 @@ const ETIQUETAS = {
 };
 const ENT = ["PERSONA", "EMPRESA"];
 const GRUPOS = [  // [titulo, claves, tipos de nodo donde aplica]
+  ["Indicadores del periodo elegido", ["p_trf_in_n", "p_trf_in_monto", "p_trf_in_contrapartes", "p_trf_out_n", "p_trf_out_monto",
+                                       "p_trf_out_contrapartes", "p_ratio_pasamanos", "p_bajo_umbral_n", "p_bajo_umbral_origenes",
+                                       "p_compras_tc_monto", "p_compras_td_monto"], ENT],
+  ["Indicadores del periodo elegido", ["p_dispositivo_n_ruts"], ["DISPOSITIVO"]],
   ["Identificación", ["node_id", "rut", "node_type", "es_cliente", "segmento", "actividad", "comuna", "region", "edad", "antiguedad_empresa_meses",
                       "antiguedad_cliente_meses", "renta_estimada"], ENT],
   ["Identificación", ["node_id", "node_type", "rubro", "mcc", "riesgo_rubro", "comuna", "region"], ["COMERCIO"]],
@@ -243,8 +266,9 @@ const GRUPOS = [  // [titulo, claves, tipos de nodo donde aplica]
 function fmtValor(k, v) {
   if (v === null || v === undefined || v === "") return null;
   if (typeof v === "boolean") return v ? "Sí" : "No";
+  if (k.startsWith("p_") && v === 0) return "0";
   if (k.endsWith("monto") || k.endsWith("_30d") || k.startsWith("sub_trf") || k === "renta_estimada" || k === "comercio_ventas_ventana") return clp(v);
-  if (k === "ratio_pasamanos" || k === "pagerank_trf") return Number(v).toFixed(2);
+  if (k === "ratio_pasamanos" || k === "p_ratio_pasamanos" || k === "pagerank_trf") return Number(v).toFixed(2);
   if (k === "sub_intermediacion") return Number(v).toFixed(3);
   if (k.includes("uso") || k.startsWith("fecha")) return fecha(v);
   if (typeof v === "number") return num(v);
@@ -254,10 +278,17 @@ function fmtValor(k, v) {
 function mostrarNodo(n) {
   const d = n.data();
   const t = TIPO_NODO[d.node_type] || TIPO_NODO.DESCONOCIDO;
-  const s = d.score_riesgo || 0;
-  let html = `<div class="det"><h3>${esc(d.label)}</h3><div class="sub">${t.nombre} · ${esc(d.id)}</div>
-    <div class="score"><span class="muted">Score</span><div class="barra"><i style="width:${s}%;background:${colorScore(s)}"></i></div><b style="color:${colorScore(s)}">${s}</b></div>`;
-  if (d.motivos_riesgo) html += `<ul class="motivos-lista">${d.motivos_riesgo.split(" | ").map((m) => `<li>${esc(m)}</li>`).join("")}</ul>`;
+  const s = d.score_riesgo || 0, sp = d.score_periodo || 0;
+  const barra = (titulo, v) => `<div class="score"><span class="muted" style="min-width:92px">${titulo}</span><div class="barra"><i style="width:${v}%;background:${colorScore(v)}"></i></div><b style="color:${colorScore(v)}">${v}</b></div>`;
+  const lista = (txt) => txt ? `<ul class="motivos-lista">${txt.split(" | ").map((m) => `<li>${esc(m)}</li>`).join("")}</ul>` : "";
+  const p = ESTADO.ultimoPedido || {};
+  let html = `<div class="det"><h3>${esc(d.label)}</h3><div class="sub">${t.nombre} · ${esc(d.id)}</div>`;
+  html += barra(`Score ${ESTADO.meta?.ventana_dias || 90} días`, s) + lista(d.motivos_riesgo);
+  html += barra("Score periodo", sp) + `<div class="hint" style="margin:-2px 0 4px">${esc(p.desde || "")} → ${esc(p.hasta || "")}${d.p_parcial ? " · parcial: el índice guarda solo sus vecinos principales" : ""}</div>` + lista(d.motivos_periodo);
+  if (d.patrones?.length) {
+    html += `<div class="sec">Patrones detectados</div><ul class="motivos-lista" style="color:#7e22ce">${d.patrones.map((x) =>
+      `<li><b>${esc(x.titulo)}</b> · ${x.rol === "principal" ? "nodo principal" : "participa"} <a href="#" data-hallazgo="${esc(x.id_hallazgo)}">ver</a></li>`).join("")}</ul>`;
+  }
   const tags = [];
   if (d.semilla) tags.push(`<span class="tag">Semilla</span>`);
   if (d.es_pep) tags.push(`<span class="tag red">PEP</span>`);
@@ -284,6 +315,7 @@ function mostrarNodo(n) {
   }
   html += `</div>`;
   det.innerHTML = html;
+  det.querySelectorAll("a[data-hallazgo]").forEach((a) => a.addEventListener("click", (ev) => { ev.preventDefault(); abrirHallazgo(a.dataset.hallazgo); }));
   det.querySelectorAll("button[data-a]").forEach((b) => b.addEventListener("click", () => {
     const a = b.dataset.a;
     if (a === "expandir") expandir(d.id);
@@ -359,7 +391,7 @@ async function consultar(e) {
     ESTADO.ultimoPedido = p;
     cy.elements().remove();
     cy.add(prepararElementos(r));
-    aplicarEtiquetas(); aplicarScoreMin();
+    aplicarEtiquetas(); aplicarScoreMin(); aplicarMarcas(); aplicarPatrones();
     $("#vacio").style.display = cy.nodes().length ? "none" : "flex";
     correrLayout($("#layout").value, false);
     reportar(r.stats);
@@ -391,7 +423,7 @@ async function expandir(id) {
     const todas = { nodes: cy.nodes().map((n) => ({ data: n.data() })), edges: cy.edges().map((x) => ({ data: x.data() })) };
     prepararElementos(todas);
     cy.style().update();
-    aplicarEtiquetas(); aplicarScoreMin();
+    aplicarEtiquetas(); aplicarScoreMin(); aplicarMarcas(); aplicarPatrones();
     const nN = added.nodes().length, nE = added.edges().length;
     if (nN) cy.layout({ name: "cose", animate: "end", animationDuration: 400, randomize: false, fit: false, numIter: 600,
                         nodeRepulsion: () => 9000, idealEdgeLength: () => 90 }).run();
@@ -421,10 +453,45 @@ function aplicarEtiquetas() {
   const montos = $("#chk-montos").checked;
   cy.edges().forEach((e) => e.data("_etq", montos ? e.data("_monto") : ""));
 }
+// Marcar: destaca una lista de RUT/IDs dentro de la red visible (no consulta ni expande)
+function normalizarId(t) {
+  t = t.trim().toUpperCase();
+  const m = t.match(/^(\d{1,3}(?:\.?\d{3}){1,2})-?([\dK])$/);
+  return m ? `${m[1].replaceAll(".", "")}-${m[2]}` : t;
+}
+function aplicarMarcas() {
+  const ids = [...new Set(($("#marcar").value || "").split(/[\s,;]+/).filter(Boolean).map(normalizarId))];
+  cy.nodes().removeClass("marcado");
+  if (!ids.length) { $("#marcar-res").textContent = ""; return; }
+  const encontrados = ids.filter((id) => cy.getElementById(id).length);
+  encontrados.forEach((id) => cy.getElementById(id).addClass("marcado"));
+  const faltan = ids.length - encontrados.length;
+  $("#marcar-res").innerHTML = `<b>${encontrados.length}</b> de ${ids.length} están en la red visible` +
+    (faltan ? ` · ${faltan} no aparecen (amplía saltos o periodo, o úsalos como semilla)` : "");
+}
+
+function aplicarPatrones() {
+  const on = $("#chk-patrones").checked;
+  cy.nodes().forEach((n) => n.toggleClass("en-patron", on && (n.data("patrones") || []).length > 0));
+}
+function aplicarColorPor() {
+  ESTADO.colorPor = $("#color-por").value;
+  const campo = ESTADO.colorPor === "periodo" ? "score_periodo" : "score_riesgo";
+  cy.nodes().forEach((n) => n.data("_score", n.data(campo) ?? 0));
+  cy.style().update(); aplicarScoreMin();
+}
+function abrirHallazgo(id) {
+  const h = (ESTADO.meta?.patrones || []).find((x) => x.id_hallazgo === id);
+  if (!h) return;
+  $("#patron").value = id;
+  $("#patron").dispatchEvent(new Event("change"));
+  $("#form").requestSubmit();
+}
+
 function aplicarScoreMin() {
   const m = Number($("#score-min").value);
   $("#score-val").textContent = m;
-  cy.nodes().forEach((n) => n.toggleClass("bajo-score", m > 0 && (n.data("score_riesgo") || 0) < m && !n.data("semilla")));
+  cy.nodes().forEach((n) => n.toggleClass("bajo-score", m > 0 && (n.data("_score") || 0) < m && !n.data("semilla")));
   cy.edges().forEach((e) => e.toggleClass("bajo-score", e.source().hasClass("bajo-score") || e.target().hasClass("bajo-score")));
 }
 function descargar(nombre, contenido, tipo) {
@@ -473,7 +540,10 @@ function iniciarControles(meta) {
     const clip = t.forma === "hexagon" ? "clip-path:polygon(25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%);border:0;" : "";
     return `<div class="it"><span class="shape" style="background:${t.fondo};border-color:${t.borde};border-radius:${r};${rot}${clip}${clip ? "background:" + t.borde : ""}"></span>${t.nombre}</div>`;
   }).join("") + `<div class="it"><span class="shape" style="border:3px solid #dc2626;border-radius:50%"></span>Score ≥ 60</div>
-                 <div class="it"><span class="shape" style="border:3px solid #f59e0b;border-radius:50%"></span>Score 30–59</div>`;
+                 <div class="it"><span class="shape" style="border:3px solid #f59e0b;border-radius:50%"></span>Score 30–59</div>
+                 <div class="it"><span class="shape" style="border:0;border-radius:50%;background:#bfdbfe;box-shadow:0 0 0 3px #93c5fd"></span>RUT buscado</div>
+                 <div class="it"><span class="shape" style="border:0;border-radius:50%;background:#fde68a;box-shadow:0 0 0 3px #facc15"></span>RUT marcado</div>
+                 <div class="it"><span class="shape" style="border:0;border-radius:50%;background:#e9d5ff;box-shadow:0 0 0 3px #c084fc"></span>En patrón detectado</div>`;
   // avanzados
   $("#max_nodos").value = meta.limites.max_nodos; $("#max_nodos").max = meta.limites.max_nodos_tope;
   $("#max_vecinos").value = meta.limites.max_vecinos; $("#hub_grado").value = meta.limites.hub_grado;
@@ -482,6 +552,7 @@ function iniciarControles(meta) {
   const sel = $("#caso");
   (meta.casos_demo || []).forEach((c) => { const o = document.createElement("option"); o.value = c.caso; o.textContent = `${c.tipo} · ${c.titulo}`; sel.appendChild(o); });
   sel.onchange = () => {
+    $("#patron").value = ""; $("#patron-desc").textContent = "";
     const c = (meta.casos_demo || []).find((x) => x.caso === sel.value);
     $("#caso-desc").textContent = c ? c.descripcion : "";
     if (!c) return;
@@ -494,17 +565,46 @@ function iniciarControles(meta) {
     $("#desde").value = c.desde_sugerido || meta.fecha_min;
     $("#hasta").value = c.hasta_sugerido || meta.fecha_max;
   };
+  // patrones detectados
+  const selP = $("#patron");
+  const grupos = {};
+  (meta.patrones || []).forEach((h) => { (grupos[h.patron] = grupos[h.patron] || []).push(h); });
+  Object.entries(grupos).forEach(([cod, hs]) => {
+    const og = document.createElement("optgroup"); og.label = `${hs[0].tipo} · ${hs[0].titulo} (${hs.length})`;
+    hs.forEach((h) => { const o = document.createElement("option"); o.value = h.id_hallazgo;
+      o.textContent = `${h.nodo_principal} · ${h.n_nodos} nodos${h.monto ? " · " + clpCorto(h.monto) : ""}`; og.appendChild(o); });
+    selP.appendChild(og);
+  });
+  $("#n-patrones").textContent = (meta.patrones || []).length ? `(${meta.patrones.length})` : "(ninguno)";
+  selP.onchange = () => {
+    $("#caso").value = ""; $("#caso-desc").textContent = "";
+    const h = (meta.patrones || []).find((x) => x.id_hallazgo === selP.value);
+    $("#patron-desc").textContent = h ? h.descripcion : "";
+    if (!h) return;
+    $("#ids").value = h.nodo_principal;
+    $("#marcar").value = h.nodos.join("\n");
+    document.querySelectorAll("#tipos input").forEach((i) => (i.checked = true));
+    $("#saltos").children[0].click();
+    $("#desde").value = h.fecha_desde || meta.fecha_min;
+    $("#hasta").value = h.fecha_hasta || meta.fecha_max;
+    $("#chk-patrones").checked = true;
+  };
   // toolbar
+  $("#color-por").onchange = aplicarColorPor;
+  $("#chk-patrones").onchange = aplicarPatrones;
   $("#layout").onchange = () => correrLayout($("#layout").value);
   $("#btn-fit").onclick = () => cy.fit(undefined, 40);
   $("#chk-labels").onchange = aplicarEtiquetas;
   $("#chk-montos").onchange = aplicarEtiquetas;
   $("#score-min").oninput = aplicarScoreMin;
+  $("#btn-marcar").onclick = aplicarMarcas;
+  $("#btn-desmarcar").onclick = () => { $("#marcar").value = ""; aplicarMarcas(); };
   $("#btn-png").onclick = () => cy.elements().length && descargar("red.png", cy.png({ full: true, scale: 2, bg: "#ffffff" }));
   $("#btn-csv").onclick = () => {
     if (!cy.elements().length) return;
-    const nodos = cy.nodes().map((n) => n.data());
-    const colsN = ["id", "node_type", "label", "score_riesgo", "motivos_riesgo", "salto", "semilla", "es_cliente", "segmento", "es_pep",
+    const nodos = cy.nodes().map((n) => ({ ...n.data(), marcado: n.hasClass("marcado"),
+      patrones_txt: (n.data("patrones") || []).map((p) => p.patron).join(" | ") }));
+    const colsN = ["id", "node_type", "label", "score_riesgo", "motivos_riesgo", "score_periodo", "motivos_periodo", "patrones_txt", "salto", "semilla", "marcado", "es_cliente", "segmento", "es_pep",
                    "trf_in_n", "trf_in_monto", "trf_out_n", "trf_out_monto", "n_dispositivos", "dispositivo_n_ruts", "comunidad", "sub_grado", "sub_intermediacion"];
     descargar("nodos.csv", csv(nodos, colsN), "text/csv");
     const ar = cy.edges().map((e) => e.data());
@@ -534,6 +634,13 @@ function iniciarControles(meta) {
   $("#form").addEventListener("submit", consultar);
 }
 
+// el lienzo empieza bajo la barra de herramientas, aunque esta ocupe dos lineas
+function ajustarLienzo() {
+  const alto = $(".toolbar").offsetHeight + 20;
+  if ($("#cy").style.top !== alto + "px") { $("#cy").style.top = alto + "px"; cy.resize(); }
+}
+window.addEventListener("resize", ajustarLienzo);
+
 // ------------------------------------------------------------------ inicio
 (async () => {
   try {
@@ -542,6 +649,7 @@ function iniciarControles(meta) {
     $("#badge-backend").textContent = meta.backend === "local" ? "Modo local" : `Databricks · auth ${meta.auth}`;
     $("#usuario").textContent = meta.usuario || "";
     iniciarControles(meta);
+    ajustarLienzo();
   } catch (err) {
     setEstado(`<span class="err">No se pudo iniciar: ${esc(err.message)}</span>`);
   }

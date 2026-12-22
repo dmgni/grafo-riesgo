@@ -45,13 +45,13 @@ def main():
         print(f"  {nombre:26s} {len(pdf):>9,d}")
 
     print("Construyendo multigrafo (completo)...")
-    info = pipeline_completo(spark, D, modo="completo", motor_metricas="networkx")
+    info = pipeline_completo(spark, D, modo="completo")
     print(info)
     conteos = {t: spark.table(D.t(t)).count() for t in ("grafo_aristas", "grafo_detalle_eventos")}
     sumas = spark.table(D.t("grafo_aristas")).groupBy("grano").agg({"monto_total": "sum", "n_ops": "sum"}).collect()
 
     print("Reproceso incremental (debe dejar exactamente lo mismo)...")
-    info = pipeline_completo(spark, D, modo="incremental", dias_reproceso=3, motor_metricas="networkx")
+    info = pipeline_completo(spark, D, modo="incremental", dias_reproceso=3)
     print(info)
     for t, n in conteos.items():
         n2 = spark.table(D.t(t)).count()
@@ -59,6 +59,15 @@ def main():
     sumas2 = spark.table(D.t("grafo_aristas")).groupBy("grano").agg({"monto_total": "sum", "n_ops": "sum"}).collect()
     assert sorted(map(tuple, sumas)) == sorted(map(tuple, sumas2)), "incremental cambio montos"
     print("  incremental OK: mismas filas y montos")
+
+    print("Patrones detectados vs casos plantados:")
+    casos = {r["caso"]: set(r["involucrados"].split(",")) for r in spark.table(D.t("grafo_casos_demo")).collect()}
+    for r in spark.table(D.t("grafo_patrones")).groupBy("patron").agg({"*": "count"}).collect():
+        print(f"  {r['patron']:24s} {r['count(1)']:>5d} hallazgos")
+    for h in spark.table(D.t("grafo_patrones")).collect():
+        en = [c for c, inv in casos.items() if set(h["nodos"]) <= inv]
+        if en:
+            print(f"  ✓ {h['patron']:24s} -> caso {en[0]} ({h['n_nodos']} nodos)")
     for t in ("grafo_nodos", "grafo_aristas", "grafo_adyacencia", "grafo_detalle_eventos"):
         print(f"  {t:26s} {spark.table(D.t(t)).count():>9,d}")
     print(f"Listo en {time.time() - t0:.0f}s")

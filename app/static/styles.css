@@ -44,6 +44,7 @@ textarea:focus,input:focus,select:focus{outline:2px solid #bfdbfe;border-color:#
 .tipo:hover{background:var(--soft)}
 .tipo .sw{width:22px;height:0;border-top:3px solid;border-radius:2px}
 .tipo .sw.dash{border-top-style:dashed}.tipo .sw.dot{border-top-style:dotted}
+.avanzado textarea{margin-top:8px}
 .avanzado{margin-top:14px;border:1px solid var(--line);border-radius:6px;padding:8px 10px}
 .avanzado summary{cursor:pointer;font-weight:600;font-size:12px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
@@ -60,14 +61,14 @@ textarea:focus,input:focus,select:focus{outline:2px solid #bfdbfe;border-color:#
 .canvas-wrap{position:relative;overflow:hidden;background:
   radial-gradient(circle at 1px 1px,#dde1e7 1px,transparent 0) 0 0/22px 22px, #fafbfc}
 #cy{position:absolute;top:56px;left:0;right:0;bottom:0}
-.toolbar{position:absolute;z-index:5;top:10px;left:10px;right:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;
+.toolbar{position:absolute;z-index:5;top:10px;left:10px;right:10px;display:flex;gap:6px;font-size:12px;align-items:center;flex-wrap:wrap;
   background:rgba(255,255,255,.94);border:1px solid var(--line);border-radius:var(--r);padding:6px 8px;box-shadow:var(--shadow)}
 .toolbar select{width:auto;padding:4px 6px}
 .toolbar button{border:1px solid var(--line);background:#fff;border-radius:6px;padding:4px 10px;cursor:pointer}
 .toolbar button:hover{background:var(--soft)}
 .toolbar .sep{flex:1}
 .slider{display:flex;align-items:center;gap:6px;font-size:12px}
-.slider input{width:90px}
+.slider input{width:70px}
 .vacio{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:var(--muted);pointer-events:none;padding:40px}
 .vacio h2{color:var(--ink);font-weight:600;font-size:18px;margin:0 0 6px}
 .vacio p{max-width:420px;line-height:1.5;margin:0}

@@ -34,6 +34,10 @@
       <select id="caso"><option value="">— Elegir un caso —</option></select>
       <p id="caso-desc" class="hint"></p>
 
+      <label class="lbl" for="patron">Patrones detectados <span id="n-patrones" class="muted"></span></label>
+      <select id="patron"><option value="">— Elegir un hallazgo —</option></select>
+      <p id="patron-desc" class="hint"></p>
+
       <label class="lbl">Saltos</label>
       <div class="seg" id="saltos"></div>
 
@@ -50,6 +54,13 @@
 
       <label class="lbl">Relaciones</label>
       <div id="tipos" class="tipos"></div>
+
+      <details class="avanzado" id="marcar-box">
+        <summary>Marcar RUT en la red</summary>
+        <textarea id="marcar" rows="3" placeholder="Pega una lista de RUT o IDs (p.ej. mulas conocidas, clientes con alerta) para destacarlos en la red visible, sin expandirlos"></textarea>
+        <div class="chips"><button type="button" id="btn-marcar">Marcar</button><button type="button" id="btn-desmarcar">Limpiar</button></div>
+        <p id="marcar-res" class="hint"></p>
+      </details>
 
       <details class="avanzado">
         <summary>Opciones avanzadas</summary>
@@ -74,7 +85,7 @@
     <div class="toolbar">
       <select id="layout" title="Distribución">
         <option value="cose">Fuerzas</option>
-        <option value="concentric">Concéntrico por salto</option>
+        <option value="concentric">Concéntrico</option>
         <option value="breadthfirst">Jerárquico</option>
         <option value="circle">Círculo</option>
         <option value="grid">Grilla</option>
@@ -82,6 +93,11 @@
       <button id="btn-fit" title="Ajustar a pantalla">Ajustar</button>
       <label class="check sm"><input type="checkbox" id="chk-labels" checked> Etiquetas</label>
       <label class="check sm"><input type="checkbox" id="chk-montos"> Montos</label>
+      <select id="color-por" title="Qué score colorea los bordes de los nodos">
+        <option value="ventana">Color: score 90 d</option>
+        <option value="periodo">Color: score periodo</option>
+      </select>
+      <label class="check sm" title="Destaca en morado los nodos que participan en un patrón detectado"><input type="checkbox" id="chk-patrones"> Patrones</label>
       <label class="slider sm" title="Atenúa los nodos con score menor">Score ≥ <input type="range" id="score-min" min="0" max="100" step="5" value="0"><b id="score-val">0</b></label>
       <span class="sep"></span>
       <button id="btn-png">PNG</button>

@@ -235,6 +235,16 @@ def explorar(ids, saltos=2, desde=None, hasta=None, tipos=None, expandir_comerci
             info[f["node_id"]] = f
         n_consultas += 1
 
+    # indicadores del periodo (para todos los nodos visibles) y patrones en que participan
+    indicadores = _indicadores_periodo(R, ids_nodos, info, desde, hasta, token)
+    n_consultas += 2
+    pat = _patrones_de(R, ids_nodos, token)
+    n_consultas += 1
+    for n in ids_nodos:
+        if n in info:
+            info[n].update(indicadores.get(n, {}))
+            info[n]["patrones"] = pat.get(n, [])
+
     G = _armar_multigrafo(salto, info, aristas, encontrados, vecinos_ocultos, no_expandidos)
     salida = _a_cytoscape(G)
     salida["stats"] = {
@@ -244,6 +254,121 @@ def explorar(ids, saltos=2, desde=None, hasta=None, tipos=None, expandir_comerci
         "ms": int((time.time() - t0) * 1000), "desde": desde, "hasta": hasta,
     }
     return salida
+
+
+# ---------------------------------------------------------------------------
+# Indicadores y score del periodo elegido
+# ---------------------------------------------------------------------------
+
+_META_CACHE: dict = {}
+
+
+def _meta_valor(R, clave, defecto, token=None):
+    """Lee un valor de grafo_meta (cacheado 10 min)."""
+    ahora = time.time()
+    if not _META_CACHE or ahora - _META_CACHE.get("_ts", 0) > 600:
+        _META_CACHE.clear()
+        _META_CACHE.update({f["clave"]: f["valor"] for f in R.consultar(f"SELECT clave, valor FROM {CFG.t('grafo_meta')}", token)})
+        _META_CACHE["_ts"] = ahora
+    return _META_CACHE.get(clave, defecto)
+
+
+def _indicadores_periodo(R, ids, info, desde, hasta, token) -> dict:
+    """Recalcula, solo para los nodos visibles, los indicadores que dependen del periodo y un score del
+    periodo con las mismas reglas del job (las que dependen de flujos usan el periodo; las estaticas
+    como PEP o listas se mantienen). Para nodos con indice truncado los flujos son parciales."""
+    if not ids:
+        return {}
+    umbral = float(_meta_valor(R, "umbral_fraccionamiento", 5_000_000, token))
+    out: dict[str, dict] = {}
+    for i in range(0, len(ids), 500):
+        bloque = ids[i:i + 500]
+        filas = R.consultar(f"""
+SELECT node_id,
+  SUM(CASE WHEN edge_type = 'TRANSFERENCIA' AND direccion = 'IN'  THEN n_ops END)       AS p_trf_in_n,
+  SUM(CASE WHEN edge_type = 'TRANSFERENCIA' AND direccion = 'IN'  THEN monto_total END) AS p_trf_in_monto,
+  COUNT(DISTINCT CASE WHEN edge_type = 'TRANSFERENCIA' AND direccion = 'IN'  THEN nbr_id END) AS p_trf_in_contrapartes,
+  SUM(CASE WHEN edge_type = 'TRANSFERENCIA' AND direccion = 'OUT' THEN n_ops END)       AS p_trf_out_n,
+  SUM(CASE WHEN edge_type = 'TRANSFERENCIA' AND direccion = 'OUT' THEN monto_total END) AS p_trf_out_monto,
+  COUNT(DISTINCT CASE WHEN edge_type = 'TRANSFERENCIA' AND direccion = 'OUT' THEN nbr_id END) AS p_trf_out_contrapartes,
+  SUM(CASE WHEN edge_type = 'COMPRA_TC' AND direccion = 'OUT' THEN monto_total END)     AS p_compras_tc_monto,
+  SUM(CASE WHEN edge_type = 'COMPRA_TD' AND direccion = 'OUT' THEN monto_total END)     AS p_compras_td_monto,
+  COUNT(DISTINCT CASE WHEN edge_type = 'DISPOSITIVO' AND direccion = 'IN' THEN nbr_id END)  AS p_dispositivo_n_ruts
+FROM {CFG.t('grafo_adyacencia')}
+WHERE node_id IN ({_lista_sql(bloque)})
+  AND edge_type IN ('TRANSFERENCIA', 'COMPRA_TC', 'COMPRA_TD', 'DISPOSITIVO')
+  AND ({_filtro_periodo(desde, hasta)})
+GROUP BY node_id""", token)
+        for f in filas:
+            out[f["node_id"]] = {k: (v or 0) for k, v in f.items() if k != "node_id"}
+        ent = [n for n in bloque if (info.get(n) or {}).get("node_type") in ("PERSONA", "EMPRESA")]
+        if ent:
+            for f in R.consultar(f"""
+SELECT dst_id AS node_id, COUNT(*) AS p_bajo_umbral_n, COUNT(DISTINCT src_id) AS p_bajo_umbral_origenes
+FROM {CFG.t('grafo_detalle_eventos')}
+WHERE dst_id IN ({_lista_sql(ent)}) AND edge_type = 'TRANSFERENCIA'
+  AND fecha BETWEEN DATE '{desde}' AND DATE '{hasta}'
+  AND monto >= {umbral * 0.88} AND monto < {umbral}
+GROUP BY dst_id""", token):
+                out.setdefault(f["node_id"], {}).update(p_bajo_umbral_n=f["p_bajo_umbral_n"],
+                                                        p_bajo_umbral_origenes=f["p_bajo_umbral_origenes"])
+    claves = ["p_trf_in_n", "p_trf_in_monto", "p_trf_in_contrapartes", "p_trf_out_n", "p_trf_out_monto",
+              "p_trf_out_contrapartes", "p_compras_tc_monto", "p_compras_td_monto", "p_dispositivo_n_ruts",
+              "p_bajo_umbral_n", "p_bajo_umbral_origenes"]
+    for n in ids:
+        d = out.setdefault(n, {})
+        for k in claves:
+            d.setdefault(k, 0)
+        ti, to = d.get("p_trf_in_monto") or 0, d.get("p_trf_out_monto") or 0
+        d["p_ratio_pasamanos"] = round(min(ti, to) / max(ti, to), 3) if ti > 0 and to > 0 else 0.0
+        d["p_parcial"] = bool((info.get(n) or {}).get("indice_truncado"))
+        d["score_periodo"], d["motivos_periodo"] = _score_periodo(info.get(n) or {}, d)
+    return out
+
+
+def _score_periodo(n: dict, p: dict) -> tuple[int, str]:
+    """Mismas reglas que construccion.agregar_score. Reglas de flujo -> periodo; estaticas -> igual."""
+    t = n.get("node_type")
+    reglas = []
+    if t in ("PERSONA", "EMPRESA"):
+        n_al = (n.get("n_alertas_fraude") or 0) + (n.get("n_alertas_pla") or 0)
+        mx = n.get("max_ruts_por_dispositivo") or 0
+        reglas = [
+            (n.get("en_lista_restrictiva"), 30, "En lista restrictiva"),
+            (n.get("es_pep"), 15, "PEP"),
+            (n.get("familiar_de_pep"), 10, "Familiar de PEP"),
+            (n_al > 0, 15, f"Alertas previas: {n_al}"),
+            (p.get("p_ratio_pasamanos", 0) >= 0.8 and (p.get("p_trf_in_monto") or 0) >= 2_000_000, 20,
+             "Pasamanos en el periodo: sale casi todo lo que entra"),
+            ((n.get("antiguedad_cliente_meses") is not None and n["antiguedad_cliente_meses"] < 6)
+             and (p.get("p_trf_in_monto") or 0) >= 3_000_000, 15, "Cuenta nueva con alto flujo entrante en el periodo"),
+            ((p.get("p_bajo_umbral_origenes") or 0) >= 5, 25,
+             f"Recibe fraccionado bajo umbral desde {p.get('p_bajo_umbral_origenes')} origenes en el periodo"),
+            (mx >= 6, 25, f"Comparte dispositivo con {mx - 1} RUT"),
+            (4 <= mx <= 5, 10, f"Comparte dispositivo con {mx - 1} RUT"),
+            (t == "EMPRESA" and (n.get("antiguedad_empresa_meses") or 999) < 30 and (p.get("p_trf_in_monto") or 0) >= 50_000_000,
+             15, "Empresa reciente con alto flujo en el periodo"),
+            (t == "PERSONA" and (n.get("n_empresas_vinculadas") or 0) >= 3 and (n.get("renta_estimada") or 0) < 700_000, 20,
+             "Vinculado a 3+ empresas con renta baja (posible testaferro)"),
+        ]
+    elif t == "DISPOSITIVO":
+        k = p.get("p_dispositivo_n_ruts") or 0
+        reglas = [(k >= 6, min(100, k * 8 + 20), f"Usado por {k} RUT en el periodo"),
+                  (4 <= k <= 5, 25, f"Usado por {k} RUT en el periodo")]
+    elif t == "COMERCIO":
+        reglas = [(n.get("riesgo_rubro") == "alto", 40, "Rubro de alto riesgo"),
+                  (n.get("riesgo_rubro") == "medio", 15, "Rubro de riesgo medio")]
+    puntos = sum(pts for c, pts, _ in reglas if c)
+    return int(min(100, puntos)), " | ".join(m for c, _, m in reglas if c)
+
+
+def _patrones_de(R, ids, token) -> dict:
+    out: dict[str, list] = {}
+    for i in range(0, len(ids), 500):
+        for f in R.consultar(f"SELECT node_id, id_hallazgo, patron, titulo, tipo, rol FROM {CFG.t('grafo_patrones_nodos')} "
+                             f"WHERE node_id IN ({_lista_sql(ids[i:i + 500])})", token):
+            out.setdefault(f["node_id"], []).append({k: f[k] for k in ("id_hallazgo", "patron", "titulo", "tipo", "rol")})
+    return out
 
 
 def _armar_multigrafo(salto, info, aristas, semillas, ocultos, no_expandidos) -> nx.MultiDiGraph:
@@ -339,6 +464,9 @@ def meta(token=None) -> dict:
         if k in m:
             m[k] = json.loads(m[k])
     m["casos_demo"] = R.consultar(f"SELECT * FROM {CFG.t('grafo_casos_demo')} ORDER BY tipo, caso", token)
+    m["patrones"] = R.consultar(
+        f"SELECT id_hallazgo, patron, titulo, tipo, descripcion, nodo_principal, nodos, n_nodos, monto, fecha_desde, "
+        f"fecha_hasta FROM {CFG.t('grafo_patrones')} ORDER BY patron, monto DESC LIMIT 500", token)
     m["limites"] = {"max_saltos": CFG.max_saltos, "max_comercios": CFG.max_comercios, "max_nodos": CFG.max_nodos, "max_nodos_tope": CFG.max_nodos_tope,
                     "max_vecinos": CFG.max_vecinos, "hub_grado": CFG.hub_grado}
     m["backend"] = CFG.backend
