@@ -582,7 +582,8 @@ function iniciarControles(meta) {
     $("#patron-desc").textContent = h ? h.descripcion : "";
     if (!h) return;
     $("#ids").value = h.nodo_principal;
-    $("#marcar").value = h.nodos.join("\n");
+    const nodos = Array.isArray(h.nodos) ? h.nodos : (() => { try { return JSON.parse(h.nodos || "[]"); } catch (_) { return []; } })();
+    $("#marcar").value = nodos.join("\n");
     document.querySelectorAll("#tipos input").forEach((i) => (i.checked = true));
     $("#saltos").children[0].click();
     $("#desde").value = h.fecha_desde || meta.fecha_min;
