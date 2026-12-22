@@ -22,13 +22,22 @@ assert PRINCIPAL, "Completa el widget 'principal'"
 
 # COMMAND ----------
 
-TABLAS = ["grafo_nodos", "grafo_adyacencia", "grafo_detalle_eventos", "grafo_meta", "grafo_casos_demo",
-          "grafo_patrones", "grafo_patrones_nodos"]
-sentencias = [f"GRANT USE CATALOG ON CATALOG `{CAT}` TO `{PRINCIPAL}`",
-              f"GRANT USE SCHEMA ON SCHEMA `{CAT}`.`{ESQ}` TO `{PRINCIPAL}`"]
-sentencias += [f"GRANT SELECT ON TABLE `{CAT}`.`{ESQ}`.`{t}` TO `{PRINCIPAL}`" for t in TABLAS]
-# la app escribe su auditoria siempre con su propia identidad (service principal)
-sentencias += [f"GRANT SELECT, MODIFY ON TABLE `{CAT}`.`{ESQ}`.`grafo_auditoria` TO `{PRINCIPAL}`"]
-for s in sentencias:
-    print(s)
-    spark.sql(s)
+# Permiso a nivel de ESQUEMA: cubre todas las tablas grafo_* actuales y futuras, y no se pierde cuando el job
+# vuelve a crear una tabla (un GRANT por tabla puede perderse si la tabla se reemplaza).
+sentencias = [
+    f"GRANT USE CATALOG ON CATALOG `{CAT}` TO `{PRINCIPAL}`",
+    f"GRANT USE SCHEMA, SELECT ON SCHEMA `{CAT}`.`{ESQ}` TO `{PRINCIPAL}`",
+    # la app escribe su auditoria siempre con su propia identidad (service principal)
+    f"GRANT MODIFY ON TABLE `{CAT}`.`{ESQ}`.`grafo_auditoria` TO `{PRINCIPAL}`",
+]
+for s_ in sentencias:
+    print(s_)
+    spark.sql(s_)
+
+# COMMAND ----------
+
+# MAGIC %md ### Verificación: el principal debe aparecer con SELECT en el esquema
+
+# COMMAND ----------
+
+display(spark.sql(f"SHOW GRANTS ON SCHEMA `{CAT}`.`{ESQ}`"))
