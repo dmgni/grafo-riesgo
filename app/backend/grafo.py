@@ -467,6 +467,12 @@ def meta(token=None) -> dict:
     m["patrones"] = R.consultar(
         f"SELECT id_hallazgo, patron, titulo, tipo, descripcion, nodo_principal, nodos, n_nodos, monto, fecha_desde, "
         f"fecha_hasta FROM {CFG.t('grafo_patrones')} ORDER BY patron, monto DESC LIMIT 500", token)
+    for h in m["patrones"]:  # segun el conector, los arrays llegan como lista o como texto JSON
+        if isinstance(h.get("nodos"), str):
+            try:
+                h["nodos"] = json.loads(h["nodos"])
+            except ValueError:
+                h["nodos"] = [x.strip(" \"'") for x in h["nodos"].strip("[]").split(",") if x.strip()]
     m["limites"] = {"max_saltos": CFG.max_saltos, "max_comercios": CFG.max_comercios, "max_nodos": CFG.max_nodos, "max_nodos_tope": CFG.max_nodos_tope,
                     "max_vecinos": CFG.max_vecinos, "hub_grado": CFG.hub_grado}
     m["backend"] = CFG.backend
