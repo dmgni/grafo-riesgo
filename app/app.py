@@ -12,7 +12,7 @@ from datetime import date
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -128,9 +128,26 @@ def salud():
 app.mount("/static", StaticFiles(directory=os.path.join(AQUI, "static")), name="static")
 
 
+# Version de los archivos estaticos: cambia en cada despliegue o reinicio, asi el navegador nunca mezcla
+# un index.html nuevo con un app.js viejo guardado en cache.
+VERSION_ESTATICOS = str(int(time.time()))
+
+
+@app.middleware("http")
+async def sin_cache(request: Request, call_next):
+    resp = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(AQUI, "static", "index.html"))
+    with open(os.path.join(AQUI, "static", "index.html"), encoding="utf-8") as fh:
+        html = fh.read()
+    for f in ("app.js", "styles.css"):
+        html = html.replace(f"/static/{f}", f"/static/{f}?v={VERSION_ESTATICOS}")
+    return HTMLResponse(html)
 
 
 if __name__ == "__main__":
